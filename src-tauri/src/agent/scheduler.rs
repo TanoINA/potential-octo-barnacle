@@ -808,7 +808,7 @@ impl SchedulerService {
             *guard = Some(Arc::clone(&runner));
         }
         let svc = Arc::clone(self);
-        tokio::spawn(async move {
+        let task = async move {
             loop {
                 if svc.shutdown.is_cancelled() {
                     break;
@@ -835,7 +835,12 @@ impl SchedulerService {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
                 }
             }
-        });
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(task);
+        } else {
+            tauri::async_runtime::spawn(task);
+        }
     }
 }
 
@@ -1053,5 +1058,19 @@ mod tests {
 
         svc.delete_job(&created.id).await.unwrap();
         assert!(svc.list_jobs().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_background_loop_works_outside_tokio_runtime() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _topic: &str, _payload: serde_json::Value) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let svc = Arc::new(SchedulerService::new());
+        let runner = Arc::new(AgentRunner::with_scheduler(Arc::clone(&svc)));
+        svc.start_background_loop(AgentHost::new(NoopSink), runner);
+        svc.shutdown();
     }
 }

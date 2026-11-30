@@ -1723,64 +1723,68 @@ pub fn run() {
             st.scheduler
                 .start_background_loop(host(app.handle().clone()), Arc::clone(&st.runner));
 
-            let show_item = MenuItem::with_id(app, "show", "Show AetherAgent", true, None::<&str>)?;
-            let pause_item = MenuItem::with_id(
-                app,
-                "toggle_pause",
-                "Pause / Resume Schedules",
-                true,
-                None::<&str>,
-            )?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
-            let mut tray = TrayIconBuilder::new()
-                .menu(&menu)
-                .tooltip("AetherAgent")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
+            let build_tray = || -> tauri::Result<()> {
+                let show_item = MenuItem::with_id(app, "show", "Show AetherAgent", true, None::<&str>)?;
+                let pause_item = MenuItem::with_id(
+                    app,
+                    "toggle_pause",
+                    "Pause / Resume Schedules",
+                    true,
+                    None::<&str>,
+                )?;
+                let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
+                let mut tray = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("AetherAgent")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
                         }
-                    }
-                    "toggle_pause" => {
-                        let st = app.state::<AppState>();
-                        let next = !st.scheduler.is_paused();
-                        st.scheduler.set_paused(next);
-                        let _ = app.emit(
-                            "aether:notification",
-                            serde_json::json!({
-                                "title": "AetherAgent Scheduler",
-                                "body": if next { "Schedules paused" } else { "Schedules resumed" }
-                            }),
-                        );
-                    }
-                    "quit" => {
-                        let st = app.state::<AppState>();
-                        st.quitting.store(true, Ordering::Relaxed);
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        if let Some(win) = tray.app_handle().get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
+                        "toggle_pause" => {
+                            let st = app.state::<AppState>();
+                            let next = !st.scheduler.is_paused();
+                            st.scheduler.set_paused(next);
+                            let _ = app.emit(
+                                "aether:notification",
+                                serde_json::json!({
+                                    "title": "AetherAgent Scheduler",
+                                    "body": if next { "Schedules paused" } else { "Schedules resumed" }
+                                }),
+                            );
                         }
-                    }
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            if let Err(err) = tray.build(app) {
+                        "quit" => {
+                            let st = app.state::<AppState>();
+                            st.quitting.store(true, Ordering::Relaxed);
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            if let Some(win) = tray.app_handle().get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                tray.build(app)?;
+                Ok(())
+            };
+            if let Err(err) = build_tray() {
                 eprintln!("Tray icon unavailable: {err}");
                 st.minimize_to_tray.store(false, Ordering::Relaxed);
             }

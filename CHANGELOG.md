@@ -4,6 +4,13 @@ Notable changes to AetherAgent are listed here.
 
 ## [Unreleased]
 
+## [0.7.0-beta.2] - 2026-12-01
+
+### Fixed
+
+- Fixed an immediate startup crash (`there is no reactor running, must be called from the context of a Tokio 1.x runtime`) when launching the desktop app by spawning `SchedulerService::start_background_loop` through `tauri::async_runtime::spawn` when invoked from Tauri's synchronous main-thread `setup` hook.
+- Guarded system tray menu initialization inside `setup` so environments without tray support fall back cleanly without aborting startup.
+
 ## [0.7.0-beta.1] - 2026-12-01
 
 Unsigned Windows and Linux pre-release delivering the Wave 1–4 autonomy, security, integration, browser, and scheduling architecture along with a full security & reliability audit pass.
