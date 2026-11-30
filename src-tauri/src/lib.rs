@@ -1,5 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::io::AsyncWriteExt;
 
@@ -34,6 +39,9 @@ fn host(app: AppHandle) -> AgentHost {
 pub struct AppState {
     pub workspace_cwd: Mutex<String>,
     pub runner: Arc<AgentRunner>,
+    pub scheduler: Arc<agent::scheduler::SchedulerService>,
+    pub minimize_to_tray: Arc<AtomicBool>,
+    pub quitting: Arc<AtomicBool>,
 }
 
 fn bind_workspace(explicit: Option<&str>, fallback: &str) -> Result<String, String> {
@@ -432,13 +440,228 @@ fn abort_agent(state: State<'_, AppState>, run_id: String) -> Result<(), String>
 }
 
 #[tauri::command]
+fn respond_tool_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    decision: agent::policy::ToolApprovalDecision,
+    note: Option<String>,
+) -> Result<(), String> {
+    state.runner.respond_approval(
+        &approval_id,
+        agent::policy::ToolApprovalResponse { decision, note },
+    )
+}
+
+fn current_workspace_or_explicit(
+    state: &State<'_, AppState>,
+    workspace_cwd: Option<String>,
+) -> Result<String, String> {
+    let fallback = state
+        .workspace_cwd
+        .lock()
+        .map_err(|_| "Workspace lock is unavailable".to_string())?
+        .clone();
+    Ok(workspace_cwd.unwrap_or(fallback))
+}
+
+#[tauri::command]
+async fn get_project_config(
+    state: State<'_, AppState>,
+    workspace_cwd: Option<String>,
+) -> Result<agent::policy::ProjectConfig, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    Ok(agent::policy::load_project_config(&cwd).await?.unwrap_or_default())
+}
+
+#[tauri::command]
+async fn save_project_config(
+    state: State<'_, AppState>,
+    workspace_cwd: Option<String>,
+    config: agent::policy::ProjectConfig,
+) -> Result<(), String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::policy::save_project_config(&cwd, &config).await
+}
+
+#[tauri::command]
+async fn get_workspace_trust(
+    state: State<'_, AppState>,
+    workspace_cwd: Option<String>,
+) -> Result<agent::policy::WorkspaceTrustStatus, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::policy::get_workspace_trust(&cwd).await
+}
+
+#[tauri::command]
+async fn set_workspace_trust(
+    state: State<'_, AppState>,
+    workspace_cwd: Option<String>,
+    trusted: bool,
+) -> Result<agent::policy::WorkspaceTrustStatus, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::policy::set_workspace_trust(&cwd, trusted).await
+}
+
+#[tauri::command]
+async fn list_rules(
+    state: State<'_, AppState>,
+    workspace_cwd: Option<String>,
+) -> Result<Vec<agent::policy::RuleFileInfo>, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    Ok(agent::policy::load_rules(&cwd).await)
+}
+
+#[tauri::command]
+async fn save_rule(
+    state: State<'_, AppState>,
+    scope: String,
+    name: String,
+    content: String,
+    workspace_cwd: Option<String>,
+) -> Result<agent::policy::RuleFileInfo, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::policy::save_rule(&scope, &name, &content, Some(&cwd)).await
+}
+
+#[tauri::command]
+async fn delete_rule(
+    state: State<'_, AppState>,
+    scope: String,
+    name: String,
+    workspace_cwd: Option<String>,
+) -> Result<(), String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::policy::delete_rule(&scope, &name, Some(&cwd)).await
+}
+
+#[tauri::command]
+async fn get_hooks_config(
+    state: State<'_, AppState>,
+    scope: String,
+    workspace_cwd: Option<String>,
+) -> Result<agent::policy::HooksConfig, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::policy::load_hooks_config(&scope, Some(&cwd)).await
+}
+
+#[tauri::command]
+async fn save_hooks_config(
+    state: State<'_, AppState>,
+    scope: String,
+    config: agent::policy::HooksConfig,
+    workspace_cwd: Option<String>,
+) -> Result<(), String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::policy::save_hooks_config(&scope, &config, Some(&cwd)).await
+}
+
+#[tauri::command]
+async fn scan_external_agent_configs(
+    state: State<'_, AppState>,
+    workspace_cwd: Option<String>,
+) -> Result<agent::importer::ImportScanResult, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd).unwrap_or_default();
+    let ws = (!cwd.trim().is_empty()).then_some(cwd.as_str());
+    agent::importer::scan_external_agent_configs(ws).await
+}
+
+#[tauri::command]
+async fn apply_external_agent_imports(
+    state: State<'_, AppState>,
+    workspace_cwd: Option<String>,
+    selected_ids: Vec<String>,
+    overwrite_conflicts: bool,
+) -> Result<agent::importer::ImportApplyReport, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd).unwrap_or_default();
+    let ws = (!cwd.trim().is_empty()).then_some(cwd.as_str());
+    agent::importer::apply_external_agent_imports(ws, &selected_ids, overwrite_conflicts).await
+}
+
+#[tauri::command]
 async fn get_settings() -> Result<AgentSettings, String> {
     storage::load_settings().await
 }
 
 #[tauri::command]
-async fn save_settings(settings: AgentSettings) -> Result<(), String> {
-    storage::save_settings(&settings).await
+async fn save_settings(state: State<'_, AppState>, settings: AgentSettings) -> Result<(), String> {
+    storage::save_settings(&settings).await?;
+    state
+        .minimize_to_tray
+        .store(settings.minimize_to_tray_on_close, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+async fn apply_subagent_worktree(
+    state: State<'_, AppState>,
+    worktree_path: String,
+    branch: String,
+    workspace_cwd: Option<String>,
+) -> Result<String, String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::git::apply_subagent_worktree(&cwd, &worktree_path, &branch).await
+}
+
+#[tauri::command]
+async fn discard_subagent_worktree(
+    state: State<'_, AppState>,
+    worktree_path: String,
+    branch: String,
+    workspace_cwd: Option<String>,
+) -> Result<(), String> {
+    let cwd = current_workspace_or_explicit(&state, workspace_cwd)?;
+    agent::git::discard_subagent_worktree(&cwd, &worktree_path, &branch).await
+}
+
+#[tauri::command]
+async fn list_schedules(
+    state: State<'_, AppState>,
+) -> Result<Vec<agent::scheduler::ScheduledJob>, String> {
+    state.scheduler.list_jobs().await
+}
+
+#[tauri::command]
+async fn create_schedule(
+    state: State<'_, AppState>,
+    job: agent::scheduler::ScheduledJob,
+) -> Result<agent::scheduler::ScheduledJob, String> {
+    state.scheduler.upsert_job(job).await
+}
+
+#[tauri::command]
+async fn toggle_schedule(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<agent::scheduler::ScheduledJob, String> {
+    state.scheduler.toggle_job(&id, enabled).await
+}
+
+#[tauri::command]
+async fn delete_schedule(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.scheduler.delete_job(&id).await
+}
+
+#[tauri::command]
+async fn run_schedule_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
+    state
+        .scheduler
+        .execute_job(host(app), Arc::clone(&state.runner), &id)
+        .await
+}
+
+#[tauri::command]
+fn get_scheduler_paused(state: State<'_, AppState>) -> bool {
+    state.scheduler.is_paused()
+}
+
+#[tauri::command]
+fn set_scheduler_paused(state: State<'_, AppState>, paused: bool) -> bool {
+    state.scheduler.set_paused(paused)
 }
 
 #[tauri::command]
@@ -599,6 +822,7 @@ async fn deep_search(
 #[tauri::command]
 async fn delete_session(session_id: String) -> Result<(), String> {
     agent::tasks::get_task_manager().kill_session_tasks(&session_id).await;
+    agent::browser::close_session(&session_id).await;
     storage::delete_session(&session_id).await
 }
 
@@ -1461,6 +1685,10 @@ pub fn run() {
     }
     let initial_cwd = storage::load_workspace_sync();
     agent::skills::init_skills_environment();
+    let scheduler = Arc::new(agent::scheduler::SchedulerService::new());
+    let runner = Arc::new(AgentRunner::with_scheduler(Arc::clone(&scheduler)));
+    let minimize_to_tray = Arc::new(AtomicBool::new(false));
+    let quitting = Arc::new(AtomicBool::new(false));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1487,11 +1715,94 @@ pub fn run() {
             if let Ok(shortcut) = "Alt+Space".parse::<Shortcut>() {
                 let _ = app.global_shortcut().register(shortcut);
             }
+            let st = app.state::<AppState>();
+            if let Ok(settings) = tauri::async_runtime::block_on(storage::load_settings()) {
+                st.minimize_to_tray
+                    .store(settings.minimize_to_tray_on_close, Ordering::Relaxed);
+            }
+            st.scheduler
+                .start_background_loop(host(app.handle().clone()), Arc::clone(&st.runner));
+
+            let show_item = MenuItem::with_id(app, "show", "Show AetherAgent", true, None::<&str>)?;
+            let pause_item = MenuItem::with_id(
+                app,
+                "toggle_pause",
+                "Pause / Resume Schedules",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("AetherAgent")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "toggle_pause" => {
+                        let st = app.state::<AppState>();
+                        let next = !st.scheduler.is_paused();
+                        st.scheduler.set_paused(next);
+                        let _ = app.emit(
+                            "aether:notification",
+                            serde_json::json!({
+                                "title": "AetherAgent Scheduler",
+                                "body": if next { "Schedules paused" } else { "Schedules resumed" }
+                            }),
+                        );
+                    }
+                    "quit" => {
+                        let st = app.state::<AppState>();
+                        st.quitting.store(true, Ordering::Relaxed);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            if let Err(err) = tray.build(app) {
+                eprintln!("Tray icon unavailable: {err}");
+                st.minimize_to_tray.store(false, Ordering::Relaxed);
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.app_handle().state::<AppState>();
+                if !st.quitting.load(Ordering::Relaxed)
+                    && st.minimize_to_tray.load(Ordering::Relaxed)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .manage(AppState {
             workspace_cwd: Mutex::new(initial_cwd),
-            runner: Arc::new(AgentRunner::new()),
+            runner,
+            scheduler,
+            minimize_to_tray,
+            quitting,
         })
         .invoke_handler(tauri::generate_handler![
             agent::release::get_release_info,
@@ -1507,6 +1818,27 @@ pub fn run() {
             reject_review_proposal,
             send_council_message,
             abort_agent,
+            respond_tool_approval,
+            get_project_config,
+            save_project_config,
+            get_workspace_trust,
+            set_workspace_trust,
+            list_rules,
+            save_rule,
+            delete_rule,
+            get_hooks_config,
+            save_hooks_config,
+            scan_external_agent_configs,
+            apply_external_agent_imports,
+            apply_subagent_worktree,
+            discard_subagent_worktree,
+            list_schedules,
+            create_schedule,
+            toggle_schedule,
+            delete_schedule,
+            run_schedule_now,
+            get_scheduler_paused,
+            set_scheduler_paused,
             get_settings,
             save_settings,
             list_sessions,
@@ -1563,14 +1895,23 @@ pub fn run() {
         ])
         .build(context)
         .expect("error while building AetherAgent application")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                app_handle.state::<AppState>().scheduler.shutdown();
                 // Exit callbacks are synchronous; keep the async runtime alive for cleanup.
-                if let Err(error) = tauri::async_runtime::block_on(
-                    agent::tasks::get_task_manager().shutdown(std::time::Duration::from_secs(15)),
-                ) {
-                    eprintln!("Background task shutdown: {error}");
-                }
+                tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        agent::browser::close_all_sessions(),
+                    )
+                    .await;
+                    if let Err(error) = agent::tasks::get_task_manager()
+                        .shutdown(std::time::Duration::from_secs(15))
+                        .await
+                    {
+                        eprintln!("Background task shutdown: {error}");
+                    }
+                });
             }
         });
 }

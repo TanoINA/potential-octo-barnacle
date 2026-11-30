@@ -4,6 +4,24 @@ Notable changes to AetherAgent are listed here.
 
 ## [Unreleased]
 
+## [0.7.0-beta.1] - 2026-12-01
+
+Unsigned Windows and Linux pre-release delivering the Wave 1–4 autonomy, security, integration, browser, and scheduling architecture along with a full security & reliability audit pass.
+
+### Added
+
+- **Security Policy, Approvals, Rules & Lifecycle Hooks (`v0.4.0` wave)**: Interactive tool approval cards (`Allow once`, `Allow for session`, `Always allow in project`, `Deny` with note), global & per-workspace command/domain allowlists & denylists, `internetPolicy` / `nonWorkspaceFileAccess` / `mcpPolicy` controls, workspace trust fingerprinting (`.aether-agent/project.json`, `hooks.json`, `rules/*.md`), `~/.aether-agent/rules/*.md` & project rules editor, and `PreToolUse` / `PostToolUse` lifecycle hooks.
+- **Remote MCP, Rich `@` Context Mentions & Config Importer (`v0.5.0` wave)**: Remote Streamable HTTP & legacy SSE MCP transports with custom headers and same-origin enforcement, categorized `@` composer mentions (`@file:`, `@session:`, `@terminal:`, `@rule:`, `@mcp:`), and one-click dry-run importer for Hermes, Claude Code, Cursor, Codex, and Antigravity configs with automatic secret redaction.
+- **Worktree Subagent Isolation & Native Headless Browser (`v0.6.0` wave)**: Optional git worktree isolation (`isolation: "worktree"`) for subagents with Apply/Discard controls in `SubagentTreeCard`, plus 6 native CDP browser tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_screenshot`, `browser_close`) with interactive screenshot previews in `ArtifactPane`.
+- **Scheduled Automations, System Tray & Keep-Awake (`v0.7.0` wave)**: Cron (local-time Vixie syntax + `@hourly`/`@daily`/`@weekly`/`@monthly`) and one-shot scheduled background runs via `SchedulesModal` and the `manage_schedule` tool, persistent run transcripts, desktop completion notifications, system tray icon with Pause/Resume & Minimize-to-Tray, and OS sleep prevention (`KeepAwakeGuard`) during active runs.
+
+### Fixed & Hardened
+
+- Enforced untrusted workspace rule isolation (skipping unapproved project rules and hashing them into workspace trust fingerprints) and isolated operator-approved project command patterns in `~/.aether-agent/workspace-grants.json` without weakening global `Deny` policies or auto-trusting `hooks.json`.
+- Blocked shell chaining (`&&`, `||`, `;`, `|`, backticks, `$(...)`) and split destructive flags (`rm -r -f`, `git -C . reset --hard`) from bypassing allowlists/denylists, rejected UNC/NT paths before filesystem access, hardened redirect/snippet domain checks, and enforced fail-closed bounded hook execution with full process-tree cleanup.
+- Fixed Windows worktree canonicalization in subagents, preserved committed subagent work via `branch.<name>.aetherBase`, prevented `git apply` pipe deadlocks, hardened worktree path/branch validation, serialized CDP launches with post-action URL policy checks, fixed remote MCP SSE UTF-8 byte framing and strict JSON-RPC ID matching, and persisted scheduled job transcripts/artifacts with RAII slot guards and privilege clamping.
+- Fixed frontend IPC mismatches (`workspaceCwd` for worktree actions, `sessionId` for `@session:` previews), approval card failure rollback and orphan cleanup, Security Settings list textarea editing (preserving spaces/newlines), importer re-scan & `reloadSettings` sync, `SchedulesModal` live updates and past-date validation, and safe raster data-URI rendering with Raw-view base64 capping in `ArtifactPane`.
+
 ## [0.3.0-beta.3] - 2026-11-26
 
 ### Fixed

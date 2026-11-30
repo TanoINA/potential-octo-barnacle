@@ -684,7 +684,7 @@ describe('ChatCanvas prompt queueing', () => {
     // Open execution mode menu
     fireEvent.click(modeBtn);
     expect(screen.getByText('Request Review')).toBeTruthy();
-    expect(screen.getByText('Write, command, and MCP tools are blocked.')).toBeTruthy();
+    expect(screen.getByText('Pauses for interactive approval before writes, commands, and MCP tools.')).toBeTruthy();
     expect(screen.getByText('Default')).toBeTruthy();
     expect(screen.getByText('Auto (Preview)')).toBeTruthy();
 

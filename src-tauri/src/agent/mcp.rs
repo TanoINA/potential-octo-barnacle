@@ -1,4 +1,5 @@
-use super::types::McpServerConfig;
+use super::types::{McpServerConfig, McpTransport};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
+use url::Url;
 
 const MAX_MCP_FRAME_BYTES: usize = 1024 * 1024;
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -49,10 +51,28 @@ struct Shared {
 }
 
 #[derive(Clone)]
-pub struct McpClient {
+pub struct StdioMcpClient {
     shared: Arc<Shared>,
     child: Arc<Mutex<Child>>,
     reader: Arc<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+pub struct RemoteMcpClient {
+    http: reqwest::Client,
+    post_url: String,
+    headers: HashMap<String, String>,
+    session_id: Arc<StdMutex<Option<String>>>,
+    next_id: Arc<AtomicU64>,
+    sse_pending: Option<Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>>,
+    sse_failure: Option<Arc<StdMutex<Option<String>>>>,
+    sse_reader: Option<Arc<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub enum McpClient {
+    Stdio(StdioMcpClient),
+    Remote(RemoteMcpClient),
 }
 
 async fn kill_pid_tree(pid: u32) {
@@ -86,7 +106,7 @@ async fn kill_child_tree(child: &mut Child) {
     let _ = child.kill().await;
 }
 
-impl Drop for McpClient {
+impl Drop for StdioMcpClient {
     fn drop(&mut self) {
         if Arc::strong_count(&self.reader) == 1 {
             self.reader.abort();
@@ -107,6 +127,16 @@ impl Drop for McpClient {
     }
 }
 
+impl Drop for RemoteMcpClient {
+    fn drop(&mut self) {
+        if let Some(reader) = &self.sse_reader {
+            if Arc::strong_count(reader) == 1 {
+                reader.abort();
+            }
+        }
+    }
+}
+
 struct PendingRequest {
     shared: Arc<Shared>,
     id: u64,
@@ -119,7 +149,7 @@ impl Drop for PendingRequest {
     }
 }
 
-impl McpClient {
+impl StdioMcpClient {
     pub async fn connect(config: &McpServerConfig, cwd: &str) -> Result<Self, String> {
         if config.command.trim().is_empty() {
             return Err("MCP server command must not be empty".into());
@@ -313,6 +343,501 @@ impl McpClient {
         }
     }
 
+    pub async fn shutdown(&self) {
+        let mut child = self.child.lock().await;
+        self.reader.abort();
+        if let Ok(mut state) = self.shared.failure.lock() {
+            *state = Some("MCP transport closed".into());
+        }
+        if let Ok(mut pending) = self.shared.pending.lock() {
+            for (_, sender) in pending.drain() {
+                let _ = sender.send(Err("MCP transport closed".into()));
+            }
+        }
+        kill_child_tree(&mut child).await;
+    }
+}
+
+fn validate_remote_mcp_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw.trim()).map_err(|e| format!("Invalid MCP URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Remote MCP URL must use http:// or https://".into());
+    }
+    Ok(url)
+}
+
+fn same_origin(base: &Url, target: &Url) -> bool {
+    base.scheme().eq_ignore_ascii_case(target.scheme())
+        && base
+            .host_str()
+            .zip(target.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && base.port_or_known_default() == target.port_or_known_default()
+}
+
+fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_sse_event_block(raw_bytes: &[u8]) -> (String, String) {
+    let text = String::from_utf8_lossy(raw_bytes);
+    let mut ev_name = String::new();
+    let mut data_lines = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            ev_name = ev.trim().to_string();
+        } else if let Some(d) = trimmed.strip_prefix("data:") {
+            data_lines.push(d.trim_start().to_string());
+        }
+    }
+    (ev_name, data_lines.join("\n"))
+}
+
+fn parse_jsonrpc_for_id(
+    payload: &str,
+    expected_id: u64,
+) -> Option<Result<serde_json::Value, String>> {
+    let val = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    if val.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
+        return None;
+    }
+    if let Some(error) = val.get("error") {
+        let text = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("MCP server returned an error");
+        return Some(Err(text.to_string()));
+    }
+    Some(Ok(val
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)))
+}
+
+async fn read_sse_response_for_id(
+    resp: reqwest::Response,
+    expected_id: u64,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::<u8>::new();
+    let mut total_seen = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("MCP SSE response read failed: {e}"))?;
+        total_seen += chunk.len();
+        if total_seen > limit || buf.len() + chunk.len() > limit {
+            return Err("MCP HTTP response exceeds 1 MiB".into());
+        }
+        buf.extend_from_slice(&chunk);
+        while let Some((pos, sep_len)) = find_sse_event_boundary(&buf) {
+            let block = buf[..pos].to_vec();
+            buf.drain(..pos + sep_len);
+            let (_, payload) = parse_sse_event_block(&block);
+            if !payload.is_empty() {
+                if let Some(res) = parse_jsonrpc_for_id(&payload, expected_id) {
+                    return res;
+                }
+            }
+        }
+    }
+    if !buf.is_empty() {
+        let (_, payload) = parse_sse_event_block(&buf);
+        if !payload.is_empty() {
+            if let Some(res) = parse_jsonrpc_for_id(&payload, expected_id) {
+                return res;
+            }
+        }
+    }
+    Err(format!(
+        "Remote MCP SSE response contained no JSON-RPC payload matching id {expected_id}"
+    ))
+}
+
+struct SsePendingGuard {
+    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>,
+    id: u64,
+}
+
+impl Drop for SsePendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+fn apply_remote_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &HashMap<String, String>,
+) -> reqwest::RequestBuilder {
+    for (k, v) in headers {
+        if !k.trim().is_empty() {
+            req = req.header(k.trim(), v.as_str());
+        }
+    }
+    req
+}
+
+async fn read_bounded_bytes(resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("MCP HTTP read error: {e}"))?;
+        if buf.len() + bytes.len() > limit {
+            return Err("Remote MCP response exceeds 1 MiB".into());
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(buf)
+}
+
+impl RemoteMcpClient {
+    async fn connect(config: &McpServerConfig, transport: McpTransport) -> Result<Self, String> {
+        let base_url = validate_remote_mcp_url(&config.url)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+        let client = match transport {
+            McpTransport::Http => Self {
+                http,
+                post_url: base_url.to_string(),
+                headers: config.headers.clone(),
+                session_id: Arc::new(StdMutex::new(None)),
+                next_id: Arc::new(AtomicU64::new(1)),
+                sse_pending: None,
+                sse_failure: None,
+                sse_reader: None,
+            },
+            McpTransport::Sse => {
+                let req = apply_remote_headers(
+                    http.get(base_url.clone())
+                        .header("Accept", "text/event-stream"),
+                    &config.headers,
+                );
+                let resp = tokio::time::timeout(MCP_REQUEST_TIMEOUT, req.send())
+                    .await
+                    .map_err(|_| "Timed out connecting to MCP SSE stream".to_string())?
+                    .map_err(|e| format!("Could not connect to MCP SSE endpoint: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("MCP SSE endpoint returned HTTP {}", resp.status()));
+                }
+                let pending = Arc::new(StdMutex::new(HashMap::<
+                    u64,
+                    oneshot::Sender<Result<serde_json::Value, String>>,
+                >::new()));
+                let sse_failure = Arc::new(StdMutex::new(None::<String>));
+                let (ep_tx, ep_rx) = oneshot::channel::<Result<String, String>>();
+                let reader_pending = pending.clone();
+                let reader_failure = sse_failure.clone();
+                let reader_base = base_url.clone();
+                let reader = tokio::spawn(async move {
+                    let mut stream = resp.bytes_stream();
+                    let mut buf = Vec::<u8>::new();
+                    let mut ep_tx = Some(ep_tx);
+                    let failure = loop {
+                        match stream.next().await {
+                            Some(Ok(chunk)) => {
+                                if buf.len() + chunk.len() > MAX_MCP_FRAME_BYTES {
+                                    break "MCP SSE stream frame exceeds 1 MiB".to_string();
+                                }
+                                buf.extend_from_slice(&chunk);
+                                while let Some((pos, sep_len)) = find_sse_event_boundary(&buf) {
+                                    let block = buf[..pos].to_vec();
+                                    buf.drain(..pos + sep_len);
+                                    let (ev_name, payload) = parse_sse_event_block(&block);
+                                    if payload.is_empty() {
+                                        continue;
+                                    }
+                                    if ev_name == "endpoint" {
+                                        if let Some(tx) = ep_tx.take() {
+                                            let resolved = reader_base
+                                                .join(payload.trim())
+                                                .map_err(|e| format!("Invalid SSE endpoint URL: {e}"))
+                                                .and_then(|u| {
+                                                    if !same_origin(&reader_base, &u) {
+                                                        Err("Rejected cross-origin MCP SSE endpoint URL".into())
+                                                    } else {
+                                                        Ok(u.to_string())
+                                                    }
+                                                });
+                                            let _ = tx.send(resolved);
+                                        }
+                                        continue;
+                                    }
+                                    if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&payload) {
+                                        if msg.get("method").is_some() {
+                                            continue;
+                                        }
+                                        if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+                                            let sender = reader_pending
+                                                .lock()
+                                                .ok()
+                                                .and_then(|mut map| map.remove(&id));
+                                            if let Some(sender) = sender {
+                                                if let Some(error) = msg.get("error") {
+                                                    let text = error
+                                                        .get("message")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("MCP server returned an error");
+                                                    let _ = sender.send(Err(text.to_string()));
+                                                } else {
+                                                    let _ = sender.send(Ok(msg
+                                                        .get("result")
+                                                        .cloned()
+                                                        .unwrap_or(serde_json::Value::Null)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Err(e)) => break format!("MCP SSE stream error: {e}"),
+                            None => break "MCP SSE stream closed".to_string(),
+                        }
+                    };
+                    if let Ok(mut state) = reader_failure.lock() {
+                        *state = Some(failure.clone());
+                    }
+                    if let Some(tx) = ep_tx.take() {
+                        let _ = tx.send(Err(failure.clone()));
+                    }
+                    if let Ok(mut map) = reader_pending.lock() {
+                        for (_, tx) in map.drain() {
+                            let _ = tx.send(Err(failure.clone()));
+                        }
+                    }
+                });
+                let post_url = match tokio::time::timeout(MCP_REQUEST_TIMEOUT, ep_rx).await {
+                    Ok(Ok(Ok(url))) => url,
+                    Ok(Ok(Err(err))) => {
+                        reader.abort();
+                        return Err(err);
+                    }
+                    Ok(Err(_)) => {
+                        reader.abort();
+                        return Err("MCP SSE stream closed before sending endpoint".into());
+                    }
+                    Err(_) => {
+                        reader.abort();
+                        return Err("Timed out waiting for MCP SSE endpoint event".into());
+                    }
+                };
+                Self {
+                    http,
+                    post_url,
+                    headers: config.headers.clone(),
+                    session_id: Arc::new(StdMutex::new(None)),
+                    next_id: Arc::new(AtomicU64::new(1)),
+                    sse_pending: Some(pending),
+                    sse_failure: Some(sse_failure),
+                    sse_reader: Some(Arc::new(reader)),
+                }
+            }
+            McpTransport::Stdio => unreachable!(),
+        };
+
+        client
+            .request_with_timeout(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "clientInfo": { "name": "AetherAgent", "version": env!("CARGO_PKG_VERSION") }
+                }),
+                MCP_REQUEST_TIMEOUT,
+            )
+            .await?;
+        let _ = client
+            .notify("notifications/initialized", serde_json::json!({}))
+            .await;
+        Ok(client)
+    }
+
+    async fn notify(&self, method: &str, params: serde_json::Value) -> Result<(), String> {
+        let mut req = apply_remote_headers(
+            self.http
+                .post(&self.post_url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream"),
+            &self.headers,
+        );
+        if let Some(sid) = self.session_id.lock().ok().and_then(|g| g.clone()) {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        let body = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        let _ = tokio::time::timeout(MCP_REQUEST_TIMEOUT, req.json(&body).send()).await;
+        Ok(())
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut req = apply_remote_headers(
+            self.http
+                .post(&self.post_url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream"),
+            &self.headers,
+        );
+        if let Some(sid) = self.session_id.lock().ok().and_then(|g| g.clone()) {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+
+        if let Some(pending) = &self.sse_pending {
+            if let Some(failure) = self
+                .sse_failure
+                .as_ref()
+                .and_then(|f| f.lock().ok())
+                .and_then(|g| g.clone())
+            {
+                return Err(failure);
+            }
+            let (tx, rx) = oneshot::channel();
+            pending
+                .lock()
+                .map_err(|_| "MCP SSE lock poisoned")?
+                .insert(id, tx);
+            let _guard = SsePendingGuard {
+                pending: pending.clone(),
+                id,
+            };
+            let res = tokio::time::timeout(timeout, async {
+                let resp = req
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| format!("MCP POST failed: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("MCP server returned HTTP {}", resp.status()));
+                }
+                rx.await
+                    .map_err(|_| "MCP SSE response channel closed".to_string())?
+            })
+            .await;
+            return res.map_err(|_| format!("MCP request '{method}' timed out"))?;
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let resp = tokio::time::timeout_at(deadline, req.json(&payload).send())
+            .await
+            .map_err(|_| format!("MCP request '{method}' timed out"))?
+            .map_err(|e| format!("MCP HTTP request failed: {e}"))?;
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Ok(mut guard) = self.session_id.lock() {
+                *guard = Some(sid.to_string());
+            }
+        }
+        if !resp.status().is_success() {
+            return Err(format!("MCP server returned HTTP {}", resp.status()));
+        }
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ct.contains("text/event-stream") {
+            return tokio::time::timeout_at(
+                deadline,
+                read_sse_response_for_id(resp, id, MAX_MCP_FRAME_BYTES),
+            )
+            .await
+            .map_err(|_| format!("MCP response '{method}' timed out"))?;
+        }
+        let bytes = tokio::time::timeout_at(deadline, read_bounded_bytes(resp, MAX_MCP_FRAME_BYTES))
+            .await
+            .map_err(|_| format!("MCP response '{method}' timed out"))??;
+        let text = String::from_utf8_lossy(&bytes);
+        let msg: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid MCP JSON response: {e}"))?;
+        if let Some(error) = msg.get("error") {
+            let err_text = error
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MCP server returned an error");
+            return Err(err_text.to_string());
+        }
+        Ok(msg.get("result").cloned().unwrap_or(serde_json::Value::Null))
+    }
+
+    async fn shutdown(&self) {
+        if let Some(reader) = &self.sse_reader {
+            reader.abort();
+        }
+        if let Some(pending) = &self.sse_pending {
+            if let Ok(mut map) = pending.lock() {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err("MCP transport closed".into()));
+                }
+            }
+        }
+    }
+}
+
+impl McpClient {
+    pub async fn connect(config: &McpServerConfig, cwd: &str) -> Result<Self, String> {
+        match config.transport {
+            McpTransport::Stdio => StdioMcpClient::connect(config, cwd).await.map(Self::Stdio),
+            McpTransport::Http | McpTransport::Sse => RemoteMcpClient::connect(config, config.transport)
+                .await
+                .map(Self::Remote),
+        }
+    }
+
+    pub async fn request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.request_with_timeout(method, params, MCP_REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Self::Stdio(c) => c.request_with_timeout(method, params, timeout).await,
+            Self::Remote(c) => c.request_with_timeout(method, params, timeout).await,
+        }
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<serde_json::Value>, String> {
         let mut tools = Vec::new();
         let mut params = serde_json::json!({});
@@ -358,35 +883,17 @@ impl McpClient {
     }
 
     pub async fn shutdown(&self) {
-        let mut child = self.child.lock().await;
-        self.reader.abort();
-        if let Ok(mut state) = self.shared.failure.lock() {
-            *state = Some("MCP transport closed".into());
+        match self {
+            Self::Stdio(c) => c.shutdown().await,
+            Self::Remote(c) => c.shutdown().await,
         }
-        if let Ok(mut pending) = self.shared.pending.lock() {
-            for (_, sender) in pending.drain() {
-                let _ = sender.send(Err("MCP transport closed".into()));
-            }
-        }
-        if let Some(_id) = child.id() {
-            #[cfg(windows)]
-            {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    super::create_hidden_command("taskkill")
-                        .arg("/PID")
-                        .arg(_id.to_string())
-                        .arg("/T")
-                        .arg("/F")
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .kill_on_drop(true)
-                        .status(),
-                )
-                .await;
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+    }
+
+    #[cfg(test)]
+    fn stdio(&self) -> &StdioMcpClient {
+        match self {
+            Self::Stdio(c) => c,
+            Self::Remote(_) => panic!("Expected stdio MCP client"),
         }
     }
 }
@@ -656,8 +1163,8 @@ rl.on('line',line=>{
             .expect("oversized frame must fail before request timeout")
             .unwrap_err();
         assert!(error.contains("frame"), "{error}");
-        assert!(client.shared.pending.lock().unwrap().is_empty());
-        assert!(client.child.lock().await.try_wait().unwrap().is_some());
+        assert!(client.stdio().shared.pending.lock().unwrap().is_empty());
+        assert!(client.stdio().child.lock().await.try_wait().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -692,8 +1199,8 @@ rl.on('line',line=>{
         assert!(result.unwrap().unwrap_err().contains("timed out"));
         // Child-tree cleanup has a separate production bound, not the request deadline.
         assert!(request_elapsed < Duration::from_secs(6));
-        assert!(client.shared.pending.lock().unwrap().is_empty());
-        assert!(client.child.lock().await.try_wait().unwrap().is_some());
+        assert!(client.stdio().shared.pending.lock().unwrap().is_empty());
+        assert!(client.stdio().child.lock().await.try_wait().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -711,7 +1218,7 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
         )
         .await
         .is_err());
-        assert!(client.shared.pending.lock().unwrap().is_empty());
+        assert!(client.stdio().shared.pending.lock().unwrap().is_empty());
         client.shutdown().await;
     }
 
@@ -728,8 +1235,9 @@ require('readline').createInterface({input:process.stdin}).on('line',line=>{
         let client = McpClient::connect(&audit_server_config(), &audit_cwd())
             .await
             .unwrap();
-        let child = client.child.clone();
-        let reader = Arc::downgrade(&client.reader);
+        let stdio = client.stdio();
+        let child = stdio.child.clone();
+        let reader = Arc::downgrade(&stdio.reader);
         drop(client);
         // Poll observable teardown rather than assuming taskkill + process scheduling
         // always completes within a fixed 200ms on a parallel test runner.
@@ -777,6 +1285,7 @@ rl.on('line', (line) => {
             args: vec!["-e".into(), script.into()],
             env: HashMap::new(),
             enabled: true,
+            ..Default::default()
         };
         let cwd = std::env::current_dir()
             .unwrap()
@@ -824,6 +1333,7 @@ rl.on('line', (line) => {
             args: vec!["-e".into(), AUDIT_SERVER_SCRIPT.into()],
             env: HashMap::new(),
             enabled: true,
+            ..Default::default()
         }
     }
 
@@ -986,6 +1496,7 @@ rl.on('line', (line) => {{
             args: vec!["-e".into(), script],
             env: HashMap::new(),
             enabled: true,
+            ..Default::default()
         };
 
         let manager = McpManager::connect(&[config], &audit_cwd()).await;
@@ -1046,6 +1557,7 @@ rl.on('line', (line) => {
             args: vec!["-e".into(), script.into()],
             env: HashMap::new(),
             enabled: true,
+            ..Default::default()
         };
 
         let manager = McpManager::connect(&[config], &audit_cwd()).await;
@@ -1098,5 +1610,99 @@ rl.on('line', (line) => {
             );
             assert!(seen.insert(alias), "suffix {suffix} collided with another");
         }
+    }
+
+    #[tokio::test]
+    async fn remote_http_mcp_round_trip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let v: serde_json::Value = serde_json::from_str(body_str.trim()).unwrap_or_default();
+                    let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    let id = v.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    let resp_body = match method {
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {} } }
+                        }).to_string(),
+                        "tools/list" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": [{ "name": "ping", "description": "Ping remote", "inputSchema": { "type": "object", "properties": {} } }] }
+                        }).to_string(),
+                        "tools/call" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": "pong-http" }] }
+                        }).to_string(),
+                        _ => String::new(),
+                    };
+                    let status = if resp_body.is_empty() { "202 Accepted" } else { "200 OK" };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = McpServerConfig {
+            id: "remote".into(),
+            name: "Remote HTTP".into(),
+            transport: McpTransport::Http,
+            url: format!("http://{addr}/mcp"),
+            enabled: true,
+            ..Default::default()
+        };
+        let manager = McpManager::connect(&[config], "").await;
+        assert!(manager.warnings.is_empty(), "{:?}", manager.warnings);
+        assert!(manager.contains("mcp__remote__ping"));
+        let res = manager.call("mcp__remote__ping", serde_json::json!({})).await.unwrap();
+        assert_eq!(result_text(&res), "pong-http");
+        manager.shutdown().await;
+        server.abort();
+    }
+
+    #[test]
+    fn sse_framing_utf8_same_origin_and_id_matching_are_strict() {
+        // Same-origin enforcement
+        let base = url::Url::parse("https://mcp.example.com/sse").unwrap();
+        let ok = url::Url::parse("https://mcp.example.com/messages?id=1").unwrap();
+        let evil = url::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
+        assert!(same_origin(&base, &ok));
+        assert!(!same_origin(&base, &evil));
+
+        // Raw byte SSE boundary scan preserves multi-byte UTF-8 across chunk splits.
+        let mut buf = Vec::new();
+        let payload = "data: {\"text\":\"日本語\"}\n\n";
+        let bytes = payload.as_bytes();
+        let mid = bytes.iter().position(|&b| b >= 0x80).unwrap() + 1;
+        buf.extend_from_slice(&bytes[..mid]);
+        assert!(find_sse_event_boundary(&buf).is_none());
+        buf.extend_from_slice(&bytes[mid..]);
+        let (end, sep) = find_sse_event_boundary(&buf).unwrap();
+        let raw = std::str::from_utf8(&buf[..end]).unwrap();
+        assert!(raw.contains("日本語"));
+        assert_eq!(sep, 2);
+
+        // JSON-RPC ID matching rejects mismatched IDs instead of returning wrong response.
+        let wrong_id = serde_json::json!({"jsonrpc": "2.0", "id": 99, "result": {"ok": true}});
+        let right_id = serde_json::json!({"jsonrpc": "2.0", "id": 42, "result": {"ok": true}});
+        assert!(parse_jsonrpc_for_id(&wrong_id.to_string(), 42).is_none());
+        assert!(parse_jsonrpc_for_id(&right_id.to_string(), 42).is_some());
     }
 }

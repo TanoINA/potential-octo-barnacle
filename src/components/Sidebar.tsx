@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { fromMarkdown } from 'mdast-util-from-markdown';
-import { Check, ChevronDown, ChevronRight, Download, Folder, FolderPlus, GitBranch, GitCommit, Layers, Loader2, MessageSquare, MoreHorizontal, Palette, Pencil, Pin, Plus, RefreshCw, Search, Settings, Sparkles, Trash2, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Clock, Download, Folder, FolderPlus, GitBranch, GitCommit, Layers, Loader2, MessageSquare, MoreHorizontal, Palette, Pencil, Pin, Plus, RefreshCw, Search, Settings, Sparkles, Trash2, X } from 'lucide-react';
 import type { DeepSearchResult, EffectiveRunConfig, Session, SessionActivity } from '../types/agent';
 import { useTheme } from '../themes';
 import { AetherLogo } from './AetherLogo';
@@ -20,6 +20,7 @@ interface SidebarProps {
   onDeepSearch?: (query: string) => Promise<DeepSearchResult[]>;
   onExportSession: (id: string, format: 'json' | 'markdown' | 'html') => void;
   onOpenSettings: () => void;
+  onOpenSchedules?: () => void;
   onOpenArtifactsLibrary?: () => void;
   workspaceCwd: string;
   onSelectWorkspace: () => void;
@@ -123,6 +124,7 @@ export const Sidebar = memo(function Sidebar({
   gitStatus,
   onRefreshGitStatus,
   onCommitWorkspace,
+  onOpenSchedules,
 }: SidebarProps) {
   const { preset, cycleTheme } = useTheme();
   const [gitDrawerOpen, setGitDrawerOpen] = useState(false);
@@ -646,6 +648,17 @@ export const Sidebar = memo(function Sidebar({
           >
             <Palette size={14} />
           </button>
+          {onOpenSchedules && (
+            <button
+              type="button"
+              onClick={onOpenSchedules}
+              className="icon-button rounded-lg"
+              aria-label="Open scheduled tasks"
+              title="Scheduled Automations (/schedule)"
+            >
+              <Clock size={14} />
+            </button>
+          )}
           <button type="button" onClick={onOpenSettings} className="icon-button rounded-lg" aria-label="Open settings"><Settings size={15} /></button>
         </div>
       </div>

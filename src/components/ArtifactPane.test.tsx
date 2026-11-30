@@ -132,4 +132,45 @@ describe('ArtifactPane', () => {
     );
     expect(container.querySelector('pre code')?.textContent).toContain('const ok = true;');
   });
+
+  it('renders data URI image screenshots in preview mode', () => {
+    const imgArtifact: Artifact = {
+      id: 'img-1',
+      title: 'Screenshot: https://example.com',
+      type: 'image',
+      content: 'data:image/png;base64,iVBORw0KGgo=',
+      timestamp: 10,
+    };
+    render(<ArtifactPane artifacts={[imgArtifact]} activeArtifactId="img-1" initialTab="code" onSelectArtifact={vi.fn()} onClose={vi.fn()} />);
+    const img = screen.getByRole('img', { name: 'Screenshot: https://example.com' }) as HTMLImageElement;
+    expect(img.src).toContain('data:image/png;base64,iVBORw0KGgo=');
+  });
+
+  it('blocks SVG data URIs from rendering as img and summarizes huge base64 PNGs in Raw view', () => {
+    const svgDataImg: Artifact = {
+      id: 'img-svg',
+      title: 'Suspicious SVG data',
+      type: 'image',
+      content: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+      timestamp: 11,
+    };
+    const bigPng: Artifact = {
+      id: 'img-big',
+      title: 'Large Screenshot',
+      type: 'image',
+      content: `data:image/png;base64,${'A'.repeat(4096)}`,
+      timestamp: 12,
+    };
+    const { rerender } = render(
+      <ArtifactPane artifacts={[svgDataImg, bigPng]} activeArtifactId="img-svg" initialTab="code" onSelectArtifact={vi.fn()} onClose={vi.fn()} />,
+    );
+    expect(screen.queryByRole('img')).toBeNull();
+
+    rerender(
+      <ArtifactPane artifacts={[svgDataImg, bigPng]} activeArtifactId="img-big" initialTab="code" onSelectArtifact={vi.fn()} onClose={vi.fn()} />,
+    );
+    expect(screen.getByRole('img', { name: 'Large Screenshot' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Raw' }));
+    expect(screen.queryByRole('img')).toBeNull();
+  });
 });

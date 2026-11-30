@@ -5,6 +5,7 @@ import {
   AlertCircle,
   Brain,
   CheckCircle2,
+  Download,
   Eye,
   EyeOff,
   FolderOpen,
@@ -15,22 +16,27 @@ import {
   RotateCcw,
   Save,
   Server,
+  Shield,
   Trash2,
   Volume2,
   X,
 } from 'lucide-react';
 import { playTaskCompleteChime } from '../utils/audioChime';
-import type { AgentSettings, ExecutionMode, McpServerConfig, ProviderConfig, ReasoningEffort, SkillInfo } from '../types/agent';
+import { DEFAULT_SECURITY_POLICY, type AgentSettings, type ExecutionMode, type McpServerConfig, type ProviderConfig, type ReasoningEffort, type SkillInfo } from '../types/agent';
 import { useModalAccessibility } from '../hooks/useModalAccessibility';
 import { useTheme } from '../themes';
 import { SegmentedControl } from './ui';
+import { SecuritySettingsTab } from './SecuritySettingsTab';
+import { ImportAgentModal } from './ImportAgentModal';
 
-type SettingsTab = 'providers' | 'agent' | 'integrations';
+type SettingsTab = 'providers' | 'agent' | 'integrations' | 'security';
 
 interface SettingsModalProps {
   onAbout?: () => void;
   settings: AgentSettings;
+  workspaceCwd?: string;
   onSave: (settings: AgentSettings) => Promise<void>;
+  onSettingsReloaded?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -70,13 +76,30 @@ export function parseEnv(value: string): Record<string, string> {
   return env;
 }
 
-export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsModalProps) {
+function headersText(server: McpServerConfig): string {
+  return Object.entries(server.headers || {}).map(([key, value]) => `${key}: ${value}`).join('\n');
+}
+
+function parseHeaders(value: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const line of value.split('\n')) {
+    const colon = line.indexOf(':');
+    const eq = line.indexOf('=');
+    const separator = colon > 0 && (eq <= 0 || colon < eq) ? colon : eq;
+    if (separator > 0) headers[line.slice(0, separator).trim()] = line.slice(separator + 1).replace(/\r$/, '').trim();
+  }
+  return headers;
+}
+
+export function SettingsModal({ settings, workspaceCwd, onSave, onSettingsReloaded, onClose, onAbout }: SettingsModalProps) {
   const [form, setForm] = useState<AgentSettings>(() => ({
     ...structuredClone(settings),
     self_improvement_enabled: settings.self_improvement_enabled ?? true,
     executionMode: settings.executionMode || 'turbo',
+    securityPolicy: { ...DEFAULT_SECURITY_POLICY, ...(settings.securityPolicy || {}) },
   }));
   const [envDrafts, setEnvDrafts] = useState<Record<string, string>>(() => Object.fromEntries(settings.mcpServers.map((server) => [server.id, envText(server)])));
+  const [headerDrafts, setHeaderDrafts] = useState<Record<string, string>>(() => Object.fromEntries(settings.mcpServers.map((server) => [server.id, headersText(server)])));
   const [selectedProviderId, setSelectedProviderId] = useState(settings.activeProviderId || settings.providers[0]?.id || '');
   const [tab, setTab] = useState<SettingsTab>('providers');
   const [saving, setSaving] = useState(false);
@@ -93,6 +116,7 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
   const [testConnectionResult, setTestConnectionResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [testingMcpId, setTestingMcpId] = useState<string | null>(null);
   const [mcpTestResults, setMcpTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   const { theme, presets, setTheme } = useTheme();
   const dialogRef = useModalAccessibility<HTMLElement>(true, () => { if (!saving) onClose(); });
@@ -103,26 +127,39 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
   const isDirty = useMemo(() => {
     const initialNormalized = {
       ...settings,
+      mcpServers: settings.mcpServers.map((server) => ({
+        ...server,
+        headers: server.headers ?? {},
+      })),
       maxTurns: settings.maxTurns ?? 0,
       self_improvement_enabled: settings.self_improvement_enabled ?? true,
       autoCompactionEnabled: settings.autoCompactionEnabled !== false,
       autoCompactionThresholdTokens: Number(settings.autoCompactionThresholdTokens) || 65536,
       executionMode: settings.executionMode || 'turbo',
+      keepAwakeDuringRuns: settings.keepAwakeDuringRuns ?? true,
+      minimizeToTrayOnClose: settings.minimizeToTrayOnClose ?? false,
+      browserExecutablePath: (settings.browserExecutablePath || '').trim(),
+      securityPolicy: { ...DEFAULT_SECURITY_POLICY, ...(settings.securityPolicy || {}) },
     };
     const currentNormalized = {
       ...form,
       mcpServers: form.mcpServers.map((server) => ({
         ...server,
         env: server.id in envDrafts ? parseEnv(envDrafts[server.id]) : server.env,
+        headers: server.id in headerDrafts ? parseHeaders(headerDrafts[server.id]) : (server.headers ?? {}),
       })),
       maxTurns: limitTurns ? Number(turnLimitDraft) : 0,
       self_improvement_enabled: form.self_improvement_enabled === true,
       autoCompactionEnabled: form.autoCompactionEnabled !== false,
       autoCompactionThresholdTokens: Number(form.autoCompactionThresholdTokens) || 65536,
       executionMode: form.executionMode || 'turbo',
+      keepAwakeDuringRuns: form.keepAwakeDuringRuns ?? true,
+      minimizeToTrayOnClose: form.minimizeToTrayOnClose ?? false,
+      browserExecutablePath: (form.browserExecutablePath || '').trim(),
+      securityPolicy: { ...DEFAULT_SECURITY_POLICY, ...(form.securityPolicy || {}) },
     };
     return JSON.stringify(initialNormalized) !== JSON.stringify(currentNormalized);
-  }, [form, settings, limitTurns, turnLimitDraft, envDrafts]);
+  }, [form, settings, limitTurns, turnLimitDraft, envDrafts, headerDrafts]);
 
 
 
@@ -261,6 +298,12 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
           ...server,
           args: server.args.filter((argument) => argument.length > 0),
           env: parseEnv(envDrafts[server.id] ?? envText(server)),
+          ...(server.transport === 'http' || server.transport === 'sse'
+            ? {
+                url: server.url?.trim() || '',
+                headers: parseHeaders(headerDrafts[server.id] ?? headersText(server)),
+              }
+            : {}),
         },
       });
       const count = Array.isArray(tools) ? tools.length : 0;
@@ -353,11 +396,18 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
         autoCompactionEnabled: form.autoCompactionEnabled !== false,
         autoCompactionThresholdTokens: Number(form.autoCompactionThresholdTokens) || 65536,
         executionMode: form.executionMode || 'turbo',
+        browserExecutablePath: form.browserExecutablePath?.trim() || undefined,
         skillPaths: form.skillPaths.map((path) => (path || '').trim()).filter(Boolean),
         mcpServers: form.mcpServers.map((server) => ({
           ...server,
           args: server.args.filter((argument) => argument.length > 0),
           env: parseEnv(envDrafts[server.id] ?? envText(server)),
+          ...(server.transport === 'http' || server.transport === 'sse'
+            ? {
+                url: server.url?.trim() || '',
+                headers: parseHeaders(headerDrafts[server.id] ?? headersText(server)),
+              }
+            : {}),
         })),
       };
       await onSave(normalized);
@@ -398,14 +448,14 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
 
           {([
 
-            ['providers', 'Providers', Server], ['agent', 'Agent defaults', Brain], ['integrations', 'Skills & MCP', ListTree],
+            ['providers', 'Providers', Server], ['agent', 'Agent defaults', Brain], ['integrations', 'Skills & MCP', ListTree], ['security', 'Security & Project', Shield],
 
           ] as const).map(([id, label, Icon]) => (
 
             <button key={id} type="button" role="tab" id={`settings-tab-${id}`} aria-selected={tab === id} aria-controls="settings-tabpanel" tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} onKeyDown={(event) => {
               if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
               event.preventDefault();
-              const tabs = ['providers', 'agent', 'integrations'] as const;
+              const tabs = ['providers', 'agent', 'integrations', 'security'] as const;
               const index = tabs.indexOf(tab);
               const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
               setTab(tabs[nextIndex]);
@@ -822,6 +872,10 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
 
                 </div>
 
+                <label className="flex items-center gap-2 text-xs" title="Prevent OS sleep while an agent run is active"><input type="checkbox" className="accent-[#58a6ff]" checked={form.keepAwakeDuringRuns ?? true} onChange={(event) => setForm({ ...form, keepAwakeDuringRuns: event.target.checked })} /> Keep computer awake during runs</label>
+
+                <label className="flex items-center gap-2 text-xs" title="Hide window to system tray instead of quitting when closed"><input type="checkbox" className="accent-[#58a6ff]" checked={form.minimizeToTrayOnClose ?? false} onChange={(event) => setForm({ ...form, minimizeToTrayOnClose: event.target.checked })} /> Minimize to system tray on close</label>
+
               </div>
 
               <section className="space-y-2" aria-labelledby="reflection-settings-heading">
@@ -937,6 +991,21 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
             <div className="space-y-5 p-5">
 
               <section>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#30363d] bg-[#0d1117] px-3 py-2.5">
+                  <div>
+                    <h3 className="text-xs font-semibold">Import from Other Agents</h3>
+                    <p className="text-[11px] text-[#8b949e]">Scan Hermes, Claude Code, Cursor, Codex, or Antigravity configs cleanly.</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="toolbar-button text-xs flex items-center gap-1.5 shrink-0"
+                    onClick={() => setImportModalOpen(true)}
+                  >
+                    <Download size={12} />
+                    Import from other agents
+                  </button>
+                </div>
+
                 <div className="mb-2 flex items-center justify-between">
                   <div>
                     <h3 className="text-xs font-semibold">Skill roots</h3>
@@ -1011,17 +1080,29 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
 
               <section>
 
-                <div className="mb-2 flex items-center justify-between"><div><h3 className="text-xs font-semibold">MCP stdio servers</h3><p className="mt-1 text-[11px] text-[#8b949e]">Enabled servers are initialized with JSON-RPC and their tools join the agent catalog.</p></div><button type="button" className="toolbar-button" onClick={() => setForm({ ...form, mcpServers: [...form.mcpServers, { id: `mcp-${Date.now()}`, name: 'MCP server', command: '', args: [], env: {}, enabled: false }] })}><Plus size={13} /> Add server</button></div>
+                <div className="mb-2 flex items-center justify-between"><div><h3 className="text-xs font-semibold">MCP servers (stdio, HTTP, SSE)</h3><p className="mt-1 text-[11px] text-[#8b949e]">Enabled servers are initialized with JSON-RPC and their tools join the agent catalog.</p></div><button type="button" className="toolbar-button" onClick={() => setForm({ ...form, mcpServers: [...form.mcpServers, { id: `mcp-${Date.now()}`, name: 'MCP server', command: '', args: [], env: {}, enabled: false }] })}><Plus size={13} /> Add server</button></div>
 
                 {form.mcpServers.length === 0 && <div className="rounded-lg border border-dashed border-[#30363d] px-4 py-6 text-center text-xs text-[#6e7681]">No MCP servers configured</div>}
 
-                {form.mcpServers.map((server) => (
+                {form.mcpServers.map((server) => {
+                  const transport = server.transport ?? 'stdio';
+                  return (
 
                   <div key={server.id} className="mb-3 space-y-3 rounded-lg border border-[#30363d] bg-[#0d1117] p-3">
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <input type="checkbox" checked={server.enabled} onChange={(event) => updateMcp(server.id, { enabled: event.target.checked })} className="accent-[#58a6ff]" aria-label={`Enable ${server.name}`} />
-                      <input className="settings-input flex-1" value={server.name} onChange={(event) => updateMcp(server.id, { name: event.target.value })} aria-label="MCP server name" />
+                      <input className="settings-input flex-1 min-w-32" value={server.name} onChange={(event) => updateMcp(server.id, { name: event.target.value })} aria-label="MCP server name" />
+                      <select
+                        className="settings-input w-28"
+                        value={transport}
+                        aria-label={`Transport for ${server.name}`}
+                        onChange={(event) => updateMcp(server.id, { transport: event.target.value as 'stdio' | 'http' | 'sse' })}
+                      >
+                        <option value="stdio">stdio</option>
+                        <option value="http">http</option>
+                        <option value="sse">sse</option>
+                      </select>
                       <button
                         type="button"
                         className="toolbar-button text-xs flex items-center gap-1 shrink-0"
@@ -1035,12 +1116,21 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
                       <button type="button" className="icon-button text-[#f85149]" onClick={() => setForm({ ...form, mcpServers: form.mcpServers.filter((item) => item.id !== server.id) })} aria-label="Delete MCP server"><Trash2 size={14} /></button>
                     </div>
 
-                    <label className="settings-label">Command<input className="settings-input font-mono" value={server.command} onChange={(event) => updateMcp(server.id, { command: event.target.value })} placeholder="node or absolute executable path" /></label>
+                    {transport === 'stdio' ? (
+                      <>
+                        <label className="settings-label">Command<input className="settings-input font-mono" value={server.command} onChange={(event) => updateMcp(server.id, { command: event.target.value })} placeholder="node or absolute executable path" /></label>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <label className="settings-label">Arguments (one per line)<textarea className="settings-input min-h-20 resize-y font-mono" value={server.args.join('\n')} onChange={(event) => updateMcp(server.id, { args: event.target.value.split('\n') })} /></label>
-                      <label className="settings-label">Environment (KEY=value per line)<textarea className="settings-input min-h-20 resize-y font-mono" value={envDrafts[server.id] ?? envText(server)} onChange={(event) => setEnvDrafts((current) => ({ ...current, [server.id]: event.target.value }))} spellCheck={false} /></label>
-                    </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <label className="settings-label">Arguments (one per line)<textarea className="settings-input min-h-20 resize-y font-mono" value={server.args.join('\n')} onChange={(event) => updateMcp(server.id, { args: event.target.value.split('\n') })} /></label>
+                          <label className="settings-label">Environment (KEY=value per line)<textarea className="settings-input min-h-20 resize-y font-mono" value={envDrafts[server.id] ?? envText(server)} onChange={(event) => setEnvDrafts((current) => ({ ...current, [server.id]: event.target.value }))} spellCheck={false} /></label>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="space-y-3">
+                        <label className="settings-label">Endpoint URL<input className="settings-input font-mono" value={server.url ?? ''} onChange={(event) => updateMcp(server.id, { url: event.target.value })} placeholder="https://example.com/mcp" /></label>
+                        <label className="settings-label">HTTP headers (Key: value per line)<textarea className="settings-input min-h-20 resize-y font-mono" value={headerDrafts[server.id] ?? headersText(server)} onChange={(event) => setHeaderDrafts((current) => ({ ...current, [server.id]: event.target.value }))} placeholder="Authorization: Bearer token" spellCheck={false} /></label>
+                      </div>
+                    )}
 
                     {mcpTestResults[server.id] && (
                       <div
@@ -1056,15 +1146,39 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
                     )}
 
                   </div>
+                  );
+                })}
 
-                ))}
+              </section>
 
+              <section className="space-y-2 border-t border-[#30363d] pt-4">
+                <div>
+                  <h3 className="text-xs font-semibold">Browser Automation (CDP)</h3>
+                  <p className="mt-0.5 text-[11px] text-[#8b949e]">Optional path to Edge, Chrome, Brave, or Chromium. Leave blank to auto-detect on launch.</p>
+                </div>
+                <label className="settings-label">
+                  Chromium / Edge / Chrome executable path
+                  <input
+                    className="settings-input font-mono"
+                    value={form.browserExecutablePath ?? ''}
+                    onChange={(event) => setForm({ ...form, browserExecutablePath: event.target.value })}
+                    placeholder="Auto-detect Edge, Chrome, Brave, or Chromium"
+                  />
+                </label>
               </section>
 
 
 
             </div>
 
+          )}
+
+          {tab === 'security' && (
+            <SecuritySettingsTab
+              globalPolicy={{ ...DEFAULT_SECURITY_POLICY, ...(form.securityPolicy || {}) }}
+              onChangeGlobalPolicy={(securityPolicy) => setForm({ ...form, securityPolicy })}
+              workspaceCwd={workspaceCwd}
+            />
           )}
 
         </div>
@@ -1080,6 +1194,37 @@ export function SettingsModal({ settings, onSave, onClose, onAbout }: SettingsMo
         </footer>
 
       </section>
+
+      <ImportAgentModal
+        open={importModalOpen}
+        workspaceCwd={workspaceCwd}
+        onClose={() => setImportModalOpen(false)}
+        onImported={async (report) => {
+          const paths = form.skillPaths.map((path) => (path || '').trim()).filter(Boolean);
+          invoke<SkillInfo[]>('list_skills', { paths }).then(setDetectedSkills).catch(() => {});
+          if (report.mcpServersAdded > 0) {
+            try {
+              const latest = await invoke<AgentSettings>('get_settings');
+              setForm((prev) => {
+                const existingIds = new Set(prev.mcpServers.map((s) => s.id));
+                const newlyAdded = latest.mcpServers.filter((s) => !existingIds.has(s.id));
+                return { ...prev, mcpServers: [...prev.mcpServers, ...newlyAdded] };
+              });
+              setEnvDrafts((prev) => ({
+                ...Object.fromEntries(latest.mcpServers.map((s) => [s.id, envText(s)])),
+                ...prev,
+              }));
+              setHeaderDrafts((prev) => ({
+                ...Object.fromEntries(latest.mcpServers.map((s) => [s.id, headersText(s)])),
+                ...prev,
+              }));
+              await onSettingsReloaded?.();
+            } catch {
+              // Ignore reload error; saved settings persist on disk.
+            }
+          }
+        }}
+      />
 
     </div>
 

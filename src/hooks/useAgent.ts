@@ -26,6 +26,8 @@ import type {
   SelfImprovementEvent,
   SessionModelOverride,
   ExecutionMode,
+  ToolApprovalDecision,
+  ToolApprovalRequest,
 } from '../types/agent';
 
 function makeId(prefix: string): string {
@@ -245,6 +247,7 @@ export function useAgent() {
   const [subagents, setSubagents] = useState<import('../types/agent').SubagentProgress[]>([]);
   const [activeSkills, setActiveSkills] = useState<import('../types/agent').SkillInfo[]>([]);
   const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<ToolApprovalRequest[]>([]);
 
   const dataRef = useRef(data);
   const settingsRef = useRef(settings);
@@ -1123,7 +1126,27 @@ export function useAgent() {
           }));
           break;
         }
+        case 'approval_request': {
+          const req = payload.data;
+          setPendingApprovals((prev) => prev.some((item) => item.approvalId === req.approvalId) ? prev : [...prev, req]);
+          transitionRun(live, 'awaiting_approval');
+          const currentSettings = settingsRef.current;
+          if (currentSettings?.notificationsEnabled !== false && typeof document !== 'undefined' && document.hidden) {
+            void showDesktopNotification('AetherAgent: Approval Needed', req.summary);
+          }
+          if (currentSettings?.soundChimeEnabled === true) {
+            void playTaskCompleteChime();
+          }
+          break;
+        }
+        case 'approval_resolved': {
+          const { approvalId } = payload.data;
+          setPendingApprovals((prev) => prev.filter((item) => item.approvalId !== approvalId));
+          transitionRun(live, 'running_tool');
+          break;
+        }
         case 'error':
+          setPendingApprovals((prev) => prev.filter((item) => item.runId !== scope.runId));
           live.failed = true;
           transitionRun(live, 'error');
           if (sessionIdRef.current === scope.sessionId) setLastError(payload.data.message);
@@ -1136,6 +1159,7 @@ export function useAgent() {
           }));
           break;
         case 'done': {
+          setPendingApprovals((prev) => prev.filter((item) => item.runId !== scope.runId));
           live.checkpointGeneration += 1;
           if (live.checkpointTimer !== null) { clearTimeout(live.checkpointTimer); live.checkpointTimer = null; }
           flushPending(live);
@@ -1467,7 +1491,21 @@ export function useAgent() {
     let formattedPrompt = activePrompt;
     if (attachments && attachments.length > 0) {
       const list = attachments
-        .map((a) => `- ${a.isDir ? '[Directory]' : '[File]'} \`${a.path}\``)
+        .map((a) => {
+          const tag = a.kind === 'session'
+            ? '[Session]'
+            : a.kind === 'terminal'
+            ? '[Terminal]'
+            : a.kind === 'rule'
+            ? '[Rule]'
+            : a.kind === 'mcp'
+            ? '[MCP]'
+            : a.isDir
+            ? '[Directory]'
+            : '[File]';
+          const preview = a.preview?.trim() ? `\n  ${a.preview.trim().replace(/\n/g, '\n  ')}` : '';
+          return `- ${tag} \`${a.path}\`${preview}`;
+        })
         .join('\n');
       formattedPrompt = activePrompt
         ? `${activePrompt}\n\n## Attached context:\n${list}`
@@ -1536,6 +1574,7 @@ export function useAgent() {
         autoCompactionEnabled: currentSettings.autoCompactionEnabled ?? true,
         autoCompactionThresholdTokens: currentSettings.autoCompactionThresholdTokens ?? 65536,
         executionMode: selectedExecutionMode,
+        securityPolicy: currentSettings.securityPolicy,
       };
       const requestB: AgentRunRequest = {
         runId,
@@ -1557,6 +1596,7 @@ export function useAgent() {
         autoCompactionEnabled: currentSettings.autoCompactionEnabled ?? true,
         autoCompactionThresholdTokens: currentSettings.autoCompactionThresholdTokens ?? 65536,
         executionMode: selectedExecutionMode,
+        securityPolicy: currentSettings.securityPolicy,
       };
       try {
         await persistData(live.data);
@@ -1605,6 +1645,7 @@ export function useAgent() {
       autoCompactionEnabled: currentSettings.autoCompactionEnabled ?? true,
       autoCompactionThresholdTokens: currentSettings.autoCompactionThresholdTokens ?? 65536,
       executionMode: selectedExecutionMode,
+      securityPolicy: currentSettings.securityPolicy,
     };
     try {
       await persistData(live.data);
@@ -1700,6 +1741,7 @@ export function useAgent() {
     live.runId = null;
     live.messageId = null;
     live.stopRequested = false;
+    setPendingApprovals((prev) => prev.filter((item) => item.sessionId !== live.data.session.id && (!runId || item.runId !== runId)));
     publishLive(live);
     if (runId) void invoke('abort_agent', { runId }).catch((error) => setLastError(`Could not stop run: ${String(error)}`));
   }, [flushPending, publishLive, viewedLive]);
@@ -1827,6 +1869,17 @@ export function useAgent() {
     });
     settingsQueueRef.current = queued.catch(() => undefined);
     await queued;
+  }, []);
+
+  const reloadSettings = useCallback(async () => {
+    try {
+      const latest = await invoke<AgentSettings>('get_settings');
+      settingsRef.current = latest;
+      confirmedSettingsRef.current = latest;
+      setSettings(latest);
+    } catch {
+      // Ignore transient reload failures; saved settings remain on disk.
+    }
   }, []);
 
   const selectModel = useCallback((providerId: string, model: string) => {
@@ -1971,6 +2024,7 @@ export function useAgent() {
       }
     }
     liveSessionsRef.current.delete(sessionId);
+    setPendingApprovals((prev) => prev.filter((item) => item.sessionId !== sessionId));
     const activities = { ...sessionActivitiesRef.current };
     delete activities[sessionId];
     sessionActivitiesRef.current = activities;
@@ -2602,8 +2656,82 @@ export function useAgent() {
     }
   }, [preview.isActive, flushPending, persistData]);
 
+  const clearResolvedWorktree = useCallback((worktreePath: string, branch: string) => {
+    const live = viewedLive();
+    let changed = false;
+    live.subagents = live.subagents.map((sub) => {
+      if (sub.worktreePath === worktreePath && sub.worktreeBranch === branch) {
+        changed = true;
+        return { ...sub, worktreePath: undefined, worktreeBranch: undefined };
+      }
+      return sub;
+    });
+    if (changed) publishLive(live);
+  }, [viewedLive, publishLive]);
+
+  const applySubagentWorktree = useCallback(async (worktreePath: string, branch: string): Promise<string> => {
+    const summary = await invoke<string>('apply_subagent_worktree', {
+      workspaceCwd: workspaceCwd || null,
+      worktreePath,
+      branch,
+    });
+    clearResolvedWorktree(worktreePath, branch);
+    void refreshGitStatus();
+    return summary;
+  }, [workspaceCwd, refreshGitStatus, clearResolvedWorktree]);
+
+  const discardSubagentWorktree = useCallback(async (worktreePath: string, branch: string): Promise<void> => {
+    await invoke('discard_subagent_worktree', {
+      workspaceCwd: workspaceCwd || null,
+      worktreePath,
+      branch,
+    });
+    clearResolvedWorktree(worktreePath, branch);
+  }, [workspaceCwd, clearResolvedWorktree]);
+
+  const respondToolApproval = useCallback(async (approvalId: string, decision: ToolApprovalDecision, note?: string) => {
+    try {
+      await invoke('respond_tool_approval', { approvalId, decision, note: note ?? null });
+      setPendingApprovals((prev) => prev.filter((item) => item.approvalId !== approvalId));
+    } catch (error) {
+      setLastError(`Failed to submit approval: ${String(error)}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unlistenNotification = listen<{ title?: string; body?: string }>('aether:notification', ({ payload }) => {
+      if (settingsRef.current?.notificationsEnabled === false) return;
+      showDesktopNotification(payload?.title || 'AetherAgent', payload?.body || '');
+    });
+    const unlistenSchedule = listen<{ sessionId?: string }>('aether:schedule-updated', ({ payload }) => {
+      void refreshSessions();
+      const targetId = payload?.sessionId;
+      if (!targetId) return;
+      const cached = liveSessionsRef.current.get(targetId);
+      if (cached && !cached.runId && targetId !== sessionIdRef.current) {
+        liveSessionsRef.current.delete(targetId);
+      }
+      if (targetId === sessionIdRef.current && !cached?.runId) {
+        void invoke<SessionPage>('load_session_page', { sessionId: targetId, limit: 50 })
+          .then((page) => {
+            if (sessionIdRef.current !== targetId) return;
+            const refreshed = liveSession(restoreSession({ ...page.data, historyWindow: page.window }, reviewResultsRef.current));
+            liveSessionsRef.current.set(targetId, refreshed);
+            publishLive(refreshed);
+          })
+          .catch(() => undefined);
+      }
+    });
+    return () => {
+      void unlistenNotification.then((fn) => fn());
+      void unlistenSchedule.then((fn) => fn());
+    };
+  }, [refreshSessions, publishLive]);
+
   return {
     prepareForUpdate,
+    applySubagentWorktree,
+    discardSubagentWorktree,
     messages: preview.page?.data.messages ?? data.messages,
     isHistoryPreview: preview.page !== null || preview.loading,
     historyView: preview.page ? 'around' as const : 'latest' as const,
@@ -2663,6 +2791,7 @@ export function useAgent() {
     exportSession,
     clearCurrentSession,
     updateSettings,
+    reloadSettings,
     selectModel,
     updateRunConfig,
     clearModelOverride,
@@ -2675,5 +2804,7 @@ export function useAgent() {
     gitStatus,
     refreshGitStatus,
     commitWorkspaceChanges,
+    pendingApprovals,
+    respondToolApproval,
   };
 }

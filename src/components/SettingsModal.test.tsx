@@ -209,6 +209,7 @@ describe('SettingsModal keyboard navigation', () => {
     const providers = screen.getByRole('tab', { name: 'Providers' });
     const agent = screen.getByRole('tab', { name: 'Agent defaults' });
     const integrations = screen.getByRole('tab', { name: 'Skills & MCP' });
+    const security = screen.getByRole('tab', { name: 'Security & Project' });
     expect(providers.getAttribute('aria-selected')).toBe('true');
     expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe('settings-tab-providers');
     providers.focus();
@@ -222,17 +223,20 @@ describe('SettingsModal keyboard navigation', () => {
     expect(document.activeElement).toBe(integrations);
     fireEvent.keyDown(integrations, { key: 'ArrowRight' });
     await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
+    expect(document.activeElement).toBe(security);
+    fireEvent.keyDown(security, { key: 'ArrowRight' });
+    await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
     expect(document.activeElement).toBe(providers);
     fireEvent.keyDown(providers, { key: 'End' });
     await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
-    expect(document.activeElement).toBe(integrations);
-    fireEvent.keyDown(integrations, { key: 'Home' });
+    expect(document.activeElement).toBe(security);
+    fireEvent.keyDown(security, { key: 'Home' });
     await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
     expect(document.activeElement).toBe(providers);
     fireEvent.keyDown(providers, { key: 'ArrowLeft' });
     await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
-    expect(document.activeElement).toBe(integrations);
-    expect(integrations.getAttribute('tabindex')).toBe('0');
+    expect(document.activeElement).toBe(security);
+    expect(security.getAttribute('tabindex')).toBe('0');
     expect(providers.getAttribute('tabindex')).toBe('-1');
   });
 });
@@ -424,5 +428,58 @@ describe('optional main-agent turn limit', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(onSave).not.toHaveBeenCalled();
     expect(await screen.findByText(/maximum agent turns must be a positive whole number/i)).toBeTruthy();
+  });
+
+  it('edits and saves global security policy from Security & Project tab', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsModal settings={baseSettings} onSave={onSave} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('tab', { name: /Security & Project/i }));
+    const denyBox = screen.getByPlaceholderText(/rm -rf \*/i);
+    fireEvent.change(denyBox, { target: { value: 'rm -rf *\nformat *' } });
+    fireEvent.change(screen.getByLabelText(/Internet Access Policy/i), { target: { value: 'ask' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onSave.mock.calls[0][0].securityPolicy).toMatchObject({
+      commandDenylist: ['rm -rf *', 'format *'],
+      internetPolicy: 'ask',
+    });
+  });
+
+  it('configures keep-awake, tray close behavior, and remote HTTP MCP transport', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const settingsWithMcp: AgentSettings = {
+      ...baseSettings,
+      mcpServers: [
+        { id: 'mcp-1', name: 'Remote Docs', command: '', args: [], env: {}, enabled: true, transport: 'stdio' },
+      ],
+    };
+    render(<SettingsModal settings={settingsWithMcp} onSave={onSave} onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent defaults' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Keep computer awake during runs' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Minimize to system tray on close' }));
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Skills & MCP' }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Transport for Remote Docs' }), { target: { value: 'http' } });
+    fireEvent.change(screen.getByPlaceholderText('https://example.com/mcp'), { target: { value: 'https://mcp.example.com/rpc' } });
+    fireEvent.change(screen.getByPlaceholderText('Authorization: Bearer token'), { target: { value: 'Authorization: Bearer secret-1' } });
+    fireEvent.change(screen.getByPlaceholderText('Auto-detect Edge, Chrome, Brave, or Chromium'), { target: { value: 'C:/Program Files/Chrome/chrome.exe' } });
+    expect(screen.getByRole('button', { name: 'Import from other agents' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onSave.mock.calls[0][0]).toMatchObject({
+      keepAwakeDuringRuns: false,
+      minimizeToTrayOnClose: true,
+      browserExecutablePath: 'C:/Program Files/Chrome/chrome.exe',
+      mcpServers: [
+        expect.objectContaining({
+          id: 'mcp-1',
+          transport: 'http',
+          url: 'https://mcp.example.com/rpc',
+          headers: { Authorization: 'Bearer secret-1' },
+        }),
+      ],
+    });
   });
 });

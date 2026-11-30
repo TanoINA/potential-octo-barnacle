@@ -1,14 +1,17 @@
 import { useState } from 'react';
-import { Ban, Bot, CheckCircle2, ChevronDown, ChevronRight, FileCode2, Loader2, XCircle } from 'lucide-react';
+import { Ban, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, FileCode2, GitBranch, Loader2, Trash2, XCircle } from 'lucide-react';
 import type { SubagentProgress } from '../types/agent';
 
 interface SubagentTreeCardProps {
   subagents: SubagentProgress[];
   onSelectArtifact?: (artifactId: string) => void;
+  onApplyWorktree?: (worktreePath: string, branch: string) => Promise<string | void>;
+  onDiscardWorktree?: (worktreePath: string, branch: string) => Promise<void>;
 }
 
-export function SubagentTreeCard({ subagents, onSelectArtifact }: SubagentTreeCardProps) {
+export function SubagentTreeCard({ subagents, onSelectArtifact, onApplyWorktree, onDiscardWorktree }: SubagentTreeCardProps) {
   const [expanded, setExpanded] = useState(false);
+  const [wtStates, setWtStates] = useState<Record<string, { busy?: boolean; message?: string; resolved?: boolean }>>({});
 
   if (!subagents || subagents.length === 0) return null;
 
@@ -102,6 +105,52 @@ export function SubagentTreeCard({ subagents, onSelectArtifact }: SubagentTreeCa
                       <FileCode2 size={11} />
                       <span>View Generated Artifact</span>
                     </button>
+                  )}
+
+                  {sub.worktreePath && sub.worktreeBranch && !wtStates[sub.id]?.resolved && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <span className="inline-flex items-center gap-1 rounded border border-[#30363d] bg-[#161b22] px-1.5 py-0.5 font-mono text-[#8b949e]">
+                        <GitBranch size={10} />
+                        {sub.worktreeBranch} ({sub.filesChangedCount ?? 0} files)
+                      </span>
+                      {isCompleted && onApplyWorktree && (
+                        <button
+                          type="button"
+                          disabled={wtStates[sub.id]?.busy}
+                          onClick={() => {
+                            setWtStates((p) => ({ ...p, [sub.id]: { busy: true } }));
+                            void onApplyWorktree(sub.worktreePath!, sub.worktreeBranch!)
+                              .then((msg) => {
+                                setWtStates((p) => ({ ...p, [sub.id]: { resolved: true, message: typeof msg === 'string' ? msg : 'Applied to workspace' } }));
+                              })
+                              .catch((err) => setWtStates((p) => ({ ...p, [sub.id]: { message: String(err) } })));
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-[#238636] bg-[#161b22] px-2 py-0.5 font-medium text-[#3fb950] hover:bg-[#21262d] disabled:opacity-40"
+                        >
+                          <Check size={10} /> Apply changes
+                        </button>
+                      )}
+                      {!isRunning && onDiscardWorktree && (
+                        <button
+                          type="button"
+                          disabled={wtStates[sub.id]?.busy}
+                          onClick={() => {
+                            setWtStates((p) => ({ ...p, [sub.id]: { busy: true } }));
+                            void onDiscardWorktree(sub.worktreePath!, sub.worktreeBranch!)
+                              .then(() => {
+                                setWtStates((p) => ({ ...p, [sub.id]: { resolved: true, message: 'Discarded worktree' } }));
+                              })
+                              .catch((err) => setWtStates((p) => ({ ...p, [sub.id]: { message: String(err) } })));
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-[#da3633] bg-[#161b22] px-2 py-0.5 font-medium text-[#f85149] hover:bg-[#21262d] disabled:opacity-40"
+                        >
+                          <Trash2 size={10} /> Discard
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {wtStates[sub.id]?.message && (
+                    <p className="mt-1 text-[10px] text-[#8b949e]">{wtStates[sub.id].message}</p>
                   )}
                 </div>
               </div>

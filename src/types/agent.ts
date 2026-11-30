@@ -3,7 +3,7 @@ export type ProviderKind = 'openai' | 'anthropic' | 'deepseek' | 'ollama';
 export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'extra_high' | 'max' | 'ultra';
 export type ToolStatus = 'pending' | 'running' | 'done' | 'error' | 'cancelled';
 export type SessionActivity = 'running' | 'saving' | 'completed' | 'cancelled' | 'failed';
-export type ArtifactType = 'code' | 'diff' | 'terminal' | 'markdown' | 'file';
+export type ArtifactType = 'code' | 'diff' | 'terminal' | 'markdown' | 'file' | 'image';
 
 export interface FileDiffStat {
   path: string;
@@ -27,11 +27,15 @@ export interface ToolCallItem {
   filesChanged?: FileDiffStat[];
 }
 
+export type AttachmentKind = 'file' | 'folder' | 'session' | 'terminal' | 'rule' | 'mcp';
+
 export interface AttachedContext {
   id: string;
   path: string;
   name: string;
   isDir: boolean;
+  kind?: AttachmentKind;
+  preview?: string;
 }
 
 /** Prepared image bytes persisted with a user turn; never appended to display text. */
@@ -156,16 +160,83 @@ export interface ProviderConfig {
   extraBody?: Record<string, unknown>;
 }
 
+export type McpTransport = 'stdio' | 'http' | 'sse';
+
 export interface McpServerConfig {
   id: string;
   name: string;
+  transport?: McpTransport;
   command: string;
   args: string[];
   env: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
   enabled: boolean;
 }
 
 export type ExecutionMode = 'request_review' | 'default' | 'auto' | 'turbo';
+
+export type AccessPolicy = 'allow' | 'ask' | 'deny';
+
+export interface SecurityPolicyConfig {
+  commandAllowlist: string[];
+  commandDenylist: string[];
+  internetPolicy: AccessPolicy;
+  domainAllowlist: string[];
+  domainDenylist: string[];
+  nonWorkspaceFileAccess: AccessPolicy;
+  allowedExtraPaths: string[];
+  mcpPolicy: AccessPolicy;
+}
+
+export interface ProjectConfig {
+  executionMode?: ExecutionMode | null;
+  security?: SecurityPolicyConfig | null;
+  systemPromptAppend?: string | null;
+}
+
+export interface HookEntry {
+  matcher: string;
+  command: string;
+  timeoutSeconds?: number;
+}
+
+export interface HooksConfig {
+  PreToolUse: HookEntry[];
+  PostToolUse: HookEntry[];
+}
+
+export interface RuleFileInfo {
+  name: string;
+  scope: 'global' | 'project' | string;
+  path: string;
+  description: string;
+  alwaysApply: boolean;
+  globs: string[];
+  content: string;
+}
+
+export interface WorkspaceTrustStatus {
+  workspaceCwd: string;
+  trusted: boolean;
+  hasProjectHooks: boolean;
+  hasProjectAllowlist: boolean;
+  fingerprint: string;
+}
+
+export type ToolApprovalDecision = 'allow_once' | 'allow_session' | 'always_allow_workspace' | 'deny';
+
+export interface ToolApprovalRequest {
+  runId: string;
+  sessionId: string;
+  approvalId: string;
+  toolName: string;
+  summary: string;
+  detail: string;
+  riskLevel: string;
+  suggestedPattern?: string | null;
+  isMcp: boolean;
+}
 
 export interface ReviewConfig {
   /** Successful-run cadence for creation nudges; 0 disables nudges. Default: 10. */
@@ -196,6 +267,34 @@ export interface AgentSettings {
   autoCompactionEnabled?: boolean;
   autoCompactionThresholdTokens?: number;
   executionMode?: ExecutionMode;
+  securityPolicy?: SecurityPolicyConfig;
+  keepAwakeDuringRuns?: boolean;
+  minimizeToTrayOnClose?: boolean;
+  browserExecutablePath?: string;
+}
+
+export interface ImportCandidate {
+  id: string;
+  source: string;
+  kind: 'rule' | 'skill' | 'mcp' | string;
+  name: string;
+  sourcePath: string;
+  targetPath: string;
+  conflict: boolean;
+  redactedSecretsCount: number;
+  preview: string;
+}
+
+export interface ImportScanResult {
+  candidates: ImportCandidate[];
+  warnings: string[];
+}
+
+export interface ImportApplyReport {
+  imported: string[];
+  skipped: string[];
+  errors: string[];
+  mcpServersAdded: number;
 }
 
 export interface Session {
@@ -276,7 +375,19 @@ export interface AgentRunRequest {
   autoCompactionEnabled?: boolean;
   autoCompactionThresholdTokens?: number;
   executionMode?: ExecutionMode;
+  securityPolicy?: SecurityPolicyConfig;
 }
+
+export const DEFAULT_SECURITY_POLICY: SecurityPolicyConfig = {
+  commandAllowlist: [],
+  commandDenylist: [],
+  internetPolicy: 'allow',
+  domainAllowlist: [],
+  domainDenylist: [],
+  nonWorkspaceFileAccess: 'deny',
+  allowedExtraPaths: [],
+  mcpPolicy: 'allow',
+};
 
 export interface MicroCompactionEvent {
   runId: string;
@@ -299,6 +410,26 @@ export interface SubagentProgress {
   completedAt?: number;
   summary?: string;
   artifactId?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  filesChangedCount?: number;
+}
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  scheduleKind: 'cron' | 'once';
+  cronExpr?: string | null;
+  runAtMs?: number | null;
+  prompt: string;
+  workspaceCwd: string;
+  providerId?: string | null;
+  executionMode: ExecutionMode;
+  enabled: boolean;
+  lastRunAt?: number | null;
+  nextRunAt?: number | null;
+  lastStatus?: string | null;
+  lastSessionId?: string | null;
 }
 
 export interface BackgroundTask {
@@ -336,7 +467,9 @@ export type AgentEvent =
   | { type: 'skill_activated'; data: EventScope & { skill: SkillInfo } }
   | { type: 'council_chunk'; data: EventScope & { candidate: 'A' | 'B'; kind: 'content' | 'reasoning'; text: string } }
   | { type: 'council_done'; data: EventScope & { candidate: 'A' | 'B'; durationMs: number } }
-  | { type: 'notice'; data: NoticeEventData };
+  | { type: 'notice'; data: NoticeEventData }
+  | { type: 'approval_request'; data: ToolApprovalRequest }
+  | { type: 'approval_resolved'; data: EventScope & { approvalId: string; decision: ToolApprovalDecision } };
 
 export interface EffectiveRunConfig {
   provider: ProviderConfig;

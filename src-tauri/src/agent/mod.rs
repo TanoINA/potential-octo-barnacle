@@ -1,9 +1,13 @@
 #[cfg(feature = "shared-profile")]
 pub mod profile;
 pub mod events;
+pub mod browser;
 pub mod git;
 pub mod images;
+pub mod importer;
 pub mod mcp;
+pub mod policy;
+pub mod power;
 #[cfg(feature = "diagnostics")]
 pub mod native_smoke;
 pub mod provider;
@@ -13,6 +17,7 @@ pub mod review;
 pub mod review_pending;
 pub mod review_skills;
 pub mod runner;
+pub mod scheduler;
 pub mod search;
 pub mod session_pages;
 pub mod skills;

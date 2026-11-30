@@ -2018,8 +2018,33 @@ pub async fn save_workspace(cwd: &str) -> Result<(), String> {
 
 pub fn validate_mcp_server(server: &McpServerConfig) -> Result<(), String> {
     validate_safe_id(&server.id)?;
-    if server.enabled && server.command.trim().is_empty() {
-        return Err("Enabled MCP servers require a command".into());
+    for (k, v) in &server.headers {
+        reqwest::header::HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| format!("Invalid HTTP header name for MCP server '{}': {k}", server.id))?;
+        reqwest::header::HeaderValue::from_str(v)
+            .map_err(|_| format!("Invalid HTTP header value for MCP server '{}': {k}", server.id))?;
+    }
+    if server.enabled {
+        match server.transport {
+            super::types::McpTransport::Stdio => {
+                if server.command.trim().is_empty() {
+                    return Err("Enabled stdio MCP servers require a command".into());
+                }
+            }
+            super::types::McpTransport::Http | super::types::McpTransport::Sse => {
+                let raw = server.url.trim();
+                let parsed = Url::parse(raw).map_err(|_| {
+                    "Enabled HTTP/SSE MCP servers require a valid http:// or https:// URL"
+                        .to_string()
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(
+                        "Enabled HTTP/SSE MCP servers require an http:// or https:// URL with a host"
+                            .into(),
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2048,6 +2073,7 @@ pub fn inspect_paths(paths: Vec<String>) -> Vec<AttachedContext> {
                 path: trimmed,
                 name,
                 is_dir,
+                ..Default::default()
             })
         })
         .collect()
@@ -2123,6 +2149,7 @@ pub async fn save_attachment(
         path: file_path.to_string_lossy().to_string(),
         name: clean_name,
         is_dir: false,
+        ..Default::default()
     })
 }
 
@@ -5945,5 +5972,31 @@ mod tests {
         assert_eq!(read_back, b"fake-image-bytes");
 
         let _ = std::fs::remove_dir_all(&temp_workspace);
+    }
+
+    #[test]
+    fn validate_mcp_server_rejects_invalid_headers_and_remote_urls() {
+        let mut bad_header = McpServerConfig {
+            id: "srv-1".into(),
+            name: "Srv".into(),
+            command: "npx".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        bad_header.headers.insert("Bad Header\r\n".into(), "val".into());
+        assert!(validate_mcp_server(&bad_header).is_err());
+
+        let mut bad_url = McpServerConfig {
+            id: "srv-2".into(),
+            name: "Remote".into(),
+            transport: super::super::types::McpTransport::Http,
+            url: "ftp://example.com/mcp".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(validate_mcp_server(&bad_url).is_err());
+        bad_url.url = "https://example.com/mcp".into();
+        bad_url.headers.insert("Authorization".into(), "Bearer tok".into());
+        assert!(validate_mcp_server(&bad_url).is_ok());
     }
 }

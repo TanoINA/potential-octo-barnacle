@@ -12,6 +12,7 @@ const ArtifactsLibraryModal = lazy(() => import('./components/ArtifactsLibraryMo
 const InteractiveTerminal = lazy(() => import('./components/InteractiveTerminal').then((module) => ({ default: module.InteractiveTerminal })));
 const MemoryModal = lazy(() => import('./components/MemoryModal').then((module) => ({ default: module.MemoryModal })));
 const ModelPicker = lazy(() => import('./components/ModelPicker').then((module) => ({ default: module.ModelPicker })));
+const SchedulesModal = lazy(() => import('./components/SchedulesModal').then((module) => ({ default: module.SchedulesModal })));
 const SessionHistoryModal = lazy(() => import('./components/SessionHistoryModal').then((module) => ({ default: module.SessionHistoryModal })));
 const SettingsModal = lazy(() => import('./components/SettingsModal').then((module) => ({ default: module.SettingsModal })));
 const SpotlightBar = lazy(() => import('./components/SpotlightBar').then((module) => ({ default: module.SpotlightBar })));
@@ -31,6 +32,7 @@ export function App() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [liveShellOpen, setLiveShellOpen] = useState(false);
+  const [schedulesOpen, setSchedulesOpen] = useState(false);
   const isNarrowViewport = useIsNarrowViewport();
   const [sidebarOpen, setSidebarOpen] = useState(() => !isNarrowViewport);
   const [rightPaneWidth, setRightPaneWidth] = useState<number>(() => {
@@ -78,6 +80,7 @@ export function App() {
   const openMemory = useCallback(() => setMemoryOpen(true), []);
   const openSpotlight = useCallback(() => setSpotlightOpen(true), []);
   const openLiveShell = useCallback(() => setLiveShellOpen(true), []);
+  const openSchedules = useCallback(() => setSchedulesOpen(true), []);
   const toggleSidebar = useCallback(() => setSidebarOpen((value) => !value), []);
 
   // Background tasks / artifacts do not auto-force the pane open.
@@ -165,6 +168,7 @@ export function App() {
           gitStatus={agent.gitStatus}
           onRefreshGitStatus={agent.refreshGitStatus}
           onCommitWorkspace={agent.commitWorkspaceChanges}
+          onOpenSchedules={openSchedules}
         />
       )}
       <main className="flex h-full min-w-0 flex-1 flex-col">
@@ -231,6 +235,11 @@ export function App() {
           onOpenLiveShell={openLiveShell}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={toggleSidebar}
+          pendingApprovals={agent.pendingApprovals}
+          onRespondApproval={agent.respondToolApproval}
+          onOpenSchedules={openSchedules}
+          onApplyWorktree={agent.applySubagentWorktree}
+          onDiscardWorktree={agent.discardSubagentWorktree}
         />
       </main>
       {artifactOpen && canOpenInspector && !isNarrowViewport && (
@@ -307,7 +316,9 @@ export function App() {
         <OptionalPanel label="Settings" onClose={() => setSettingsOpen(false)}>
           <SettingsModal
             settings={agent.settings}
+            workspaceCwd={agent.workspaceCwd}
             onSave={agent.updateSettings}
+            onSettingsReloaded={agent.reloadSettings}
             onAbout={() => { setSettingsOpen(false); setAboutOpen(true); }}
             onClose={() => setSettingsOpen(false)}
           />
@@ -349,6 +360,20 @@ export function App() {
             onReadMemory={agent.readAgentsMd}
             onSaveMemory={agent.saveAgentsMd}
             onInitMemory={agent.initAgentsMd}
+          />
+        </OptionalPanel>
+      )}
+
+      {schedulesOpen && (
+        <OptionalPanel label="Schedules" onClose={() => setSchedulesOpen(false)}>
+          <SchedulesModal
+            open={schedulesOpen}
+            onClose={() => setSchedulesOpen(false)}
+            workspaceCwd={agent.workspaceCwd}
+            onOpenSession={(id) => {
+              setSchedulesOpen(false);
+              void agent.switchSession(id);
+            }}
           />
         </OptionalPanel>
       )}

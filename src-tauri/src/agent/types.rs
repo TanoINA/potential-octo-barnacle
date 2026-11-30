@@ -91,14 +91,33 @@ impl Default for ProviderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    Http,
+    Sse,
+}
+
+fn is_stdio_transport(t: &McpTransport) -> bool {
+    *t == McpTransport::Stdio
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct McpServerConfig {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_stdio_transport")]
+    pub transport: McpTransport,
     pub command: String,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
     pub enabled: bool,
 }
 
@@ -186,6 +205,14 @@ pub struct AgentSettings {
     pub auto_compaction_threshold_tokens: u32,
     #[serde(rename = "executionMode", default = "default_execution_mode")]
     pub execution_mode: ExecutionMode,
+    #[serde(rename = "securityPolicy", default)]
+    pub security_policy: super::policy::SecurityPolicyConfig,
+    #[serde(rename = "keepAwakeDuringRuns", default = "default_true")]
+    pub keep_awake_during_runs: bool,
+    #[serde(rename = "minimizeToTrayOnClose", default)]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(rename = "browserExecutablePath", default, skip_serializing_if = "Option::is_none")]
+    pub browser_executable_path: Option<String>,
 }
 
 impl Default for AgentSettings {
@@ -210,6 +237,10 @@ impl Default for AgentSettings {
             auto_compaction_enabled: true,
             auto_compaction_threshold_tokens: 65_536,
             execution_mode: ExecutionMode::Turbo,
+            security_policy: super::policy::SecurityPolicyConfig::default(),
+            keep_awake_during_runs: true,
+            minimize_to_tray_on_close: false,
+            browser_executable_path: None,
         }
     }
 }
@@ -247,13 +278,18 @@ pub struct ToolCallItem {
     pub files_changed: Option<Vec<FileDiffStat>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AttachedContext {
     pub id: String,
     pub path: String,
     pub name: String,
     #[serde(rename = "isDir")]
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -535,6 +571,10 @@ pub struct AgentRunRequest {
     pub auto_compaction_threshold_tokens: Option<u32>,
     #[serde(rename = "executionMode", default = "default_execution_mode")]
     pub execution_mode: ExecutionMode,
+    #[serde(rename = "securityPolicy", default)]
+    pub security_policy: super::policy::SecurityPolicyConfig,
+    #[serde(default)]
+    pub unattended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,7 +607,8 @@ pub struct SkillInfo {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SubagentProgress {
     pub id: String,
     pub role: String,
@@ -581,6 +622,12 @@ pub struct SubagentProgress {
     pub summary: Option<String>,
     #[serde(rename = "artifactId", default)]
     pub artifact_id: Option<String>,
+    #[serde(rename = "worktreePath", default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(rename = "worktreeBranch", default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(rename = "filesChangedCount", default, skip_serializing_if = "Option::is_none")]
+    pub files_changed_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -729,6 +776,10 @@ pub enum AgentEvent {
     CouncilDone(CouncilDoneData),
     #[serde(rename = "notice")]
     Notice(NoticeEventData),
+    #[serde(rename = "approval_request")]
+    ApprovalRequest(super::policy::ApprovalRequestData),
+    #[serde(rename = "approval_resolved")]
+    ApprovalResolved(super::policy::ApprovalResolvedData),
 }
 
 #[cfg(test)]

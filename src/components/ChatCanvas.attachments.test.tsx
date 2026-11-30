@@ -366,3 +366,75 @@ it('supports Tab key to complete at-mention file into context pill', async () =>
   });
   expect(textarea.value).toBe('');
 });
+
+
+it('supports categorized @ mentions (@mcp: and Rules tab)', async () => {
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === 'list_rules') {
+      return [{ name: 'style-guide', path: '.aether/rules/style.md', scope: 'workspace', content: 'Keep diffs small.' }];
+    }
+    return [];
+  });
+  setup({
+    settings: {
+      providers: [{ id: 'p1', name: 'OpenAI', kind: 'openai', baseUrl: '', apiKey: '', model: 'gpt-4o' }],
+      activeProviderId: 'p1',
+      thinking: false,
+      reasoningEffort: 'medium',
+      temperature: 0.2,
+      streamResponse: true,
+      favoriteModels: [],
+      maxTurns: 0,
+      self_improvement_enabled: false,
+      systemPrompt: '',
+      skillPaths: [],
+      mcpServers: [{ id: 'm1', name: 'docs-mcp', command: '', args: [], env: {}, enabled: true, transport: 'http', url: 'https://docs.local/mcp' }],
+    },
+  });
+  const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+
+  fireEvent.change(textarea, { target: { value: '@mcp:docs', selectionStart: 9, selectionEnd: 9 } });
+  await waitFor(() => expect(screen.getByText('docs-mcp')).toBeTruthy());
+  fireEvent.click(screen.getByText('docs-mcp'));
+
+  await waitFor(() => expect(screen.getByText('mcp')).toBeTruthy());
+  expect(screen.getByText('docs-mcp')).toBeTruthy();
+
+  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1, selectionEnd: 1 } });
+  fireEvent.click(await screen.findByRole('tab', { name: 'rules' }));
+  await waitFor(() => expect(screen.getByText('style-guide')).toBeTruthy());
+  fireEvent.click(screen.getByText('style-guide'));
+
+  await waitFor(() => expect(screen.getByText('rule')).toBeTruthy());
+  expect(screen.getByText('style-guide (workspace)')).toBeTruthy();
+});
+
+
+it('calls load_session_page with sessionId (not id) when selecting an @session mention and rewrites prefixed tabs on click', async () => {
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === 'list_sessions') {
+      return [{ id: 'sess-42', title: 'Audit Session', preview: 'Found bugs' }];
+    }
+    if (command === 'load_session_page') {
+      return { data: { messages: [{ id: 'm1', role: 'user', content: 'Fix audit', timestamp: 1 }] } };
+    }
+    if (command === 'list_rules') {
+      return [{ name: 'style-guide', path: 'D:/repo/.aether-agent/rules/style.md', scope: 'workspace', content: 'Keep lean' }];
+    }
+    return [];
+  });
+  setup();
+  const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+
+  // Switching tab while an explicit @mcp: prefix is typed rewrites the prefix.
+  fireEvent.change(textarea, { target: { value: '@mcp:aud', selectionStart: 8, selectionEnd: 8 } });
+  fireEvent.click(await screen.findByRole('tab', { name: 'sessions' }));
+  expect(textarea.value).toBe('@session:aud');
+
+  await waitFor(() => expect(screen.getByText('Audit Session')).toBeTruthy());
+  fireEvent.click(screen.getByText('Audit Session'));
+
+  await waitFor(() =>
+    expect(native.invoke).toHaveBeenCalledWith('load_session_page', { sessionId: 'sess-42', limit: 6 }),
+  );
+});

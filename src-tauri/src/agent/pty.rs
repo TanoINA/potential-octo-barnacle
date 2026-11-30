@@ -29,6 +29,7 @@ pub async fn run_shell_command(cwd: &str, command_str: &str) -> Result<ShellComm
         cwd: cwd.to_string(),
         cancel: CancellationToken::new(),
         sink: None,
+        policy: None,
     };
     let result = execute_tool(
         "run_command",

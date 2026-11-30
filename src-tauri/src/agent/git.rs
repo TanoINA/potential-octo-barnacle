@@ -555,6 +555,265 @@ pub async fn git_stage_file(cwd: &str, file_path: &str) -> Result<String, String
     Ok(format!("Staged {}", rel_str))
 }
 
+#[derive(Debug, Clone)]
+pub struct WorktreeHandle {
+    pub path: std::path::PathBuf,
+    pub branch: String,
+}
+
+fn sanitize_worktree_id(id: &str) -> Result<String, String> {
+    let clean: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean.is_empty() || clean.len() > 64 {
+        return Err("Invalid subagent worktree identifier".into());
+    }
+    Ok(clean)
+}
+
+fn validate_subagent_worktree(
+    repo_root: &str,
+    worktree_path: &str,
+    branch: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, String), String> {
+    let suffix = branch
+        .strip_prefix("aether/sub-")
+        .ok_or("Worktree branch must belong to an AetherAgent subagent")?;
+    let clean = sanitize_worktree_id(suffix)?;
+    if clean != suffix {
+        return Err("Invalid characters in subagent worktree branch".into());
+    }
+    let canon_repo = std::fs::canonicalize(repo_root)
+        .map_err(|e| format!("Workspace root is unavailable: {e}"))?;
+    let wt_parent = canon_repo.join(".aether-agent").join("worktrees");
+    if std::fs::symlink_metadata(&wt_parent)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("Worktrees directory must not be a symbolic link".into());
+    }
+    let canon_parent = std::fs::canonicalize(&wt_parent)
+        .map_err(|e| format!("Worktrees directory is unavailable: {e}"))?;
+    if !canon_parent.starts_with(&canon_repo) {
+        return Err("Worktrees directory escapes repository root".into());
+    }
+    if std::fs::symlink_metadata(worktree_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("Subagent worktree path must not be a symbolic link".into());
+    }
+    let canon_wt = std::fs::canonicalize(worktree_path)
+        .map_err(|e| format!("Subagent worktree path is unavailable: {e}"))?;
+    if canon_wt == canon_parent
+        || canon_wt.parent() != Some(canon_parent.as_path())
+        || canon_wt.file_name().and_then(|n| n.to_str()) != Some(clean.as_str())
+    {
+        return Err("Subagent worktree path escapes repository .aether-agent/worktrees".into());
+    }
+    Ok((canon_repo, canon_wt, format!("aether/sub-{clean}")))
+}
+
+fn git_cli_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{stripped}");
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    raw.into_owned()
+}
+
+pub async fn create_subagent_worktree(
+    repo_root: &str,
+    subagent_id: &str,
+) -> Result<WorktreeHandle, String> {
+    if repo_root.trim().is_empty() || !Path::new(repo_root).is_dir() {
+        return Err("Worktree isolation requires an active workspace directory".into());
+    }
+    let clean_id = sanitize_worktree_id(subagent_id)?;
+    let branch = format!("aether/sub-{clean_id}");
+    let head_check = git_output(repo_root, &["rev-parse", "--verify", "HEAD"], "rev-parse").await?;
+    if !head_check.status.success() {
+        return Err("Worktree isolation requires a git repository with at least one commit".into());
+    }
+    let base_sha = String::from_utf8_lossy(&head_check.stdout).trim().to_string();
+    let wt_root = super::tools::resolve_workspace_path(repo_root, ".aether-agent/worktrees")?;
+    tokio::fs::create_dir_all(&wt_root)
+        .await
+        .map_err(|e| format!("Failed to prepare worktrees folder: {e}"))?;
+    let wt_path = wt_root.join(&clean_id);
+    let wt_str = git_cli_path(&wt_path);
+    let add_out = git_output(
+        repo_root,
+        &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
+        "worktree add",
+    )
+    .await?;
+    ensure_success(&add_out, "worktree add")?;
+    if !base_sha.is_empty() {
+        let cfg_key = format!("branch.{branch}.aetherBase");
+        let _ = git_output(repo_root, &["config", "--local", &cfg_key, &base_sha], "config").await;
+    }
+    Ok(WorktreeHandle {
+        path: std::path::PathBuf::from(&wt_str),
+        branch,
+    })
+}
+
+async fn resolve_worktree_base_ref(wt_str: &str, branch: Option<&str>) -> String {
+    let branch_name = match branch {
+        Some(b) if !b.is_empty() => b.to_string(),
+        _ => git_output(wt_str, &["rev-parse", "--abbrev-ref", "HEAD"], "rev-parse")
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default(),
+    };
+    if !branch_name.is_empty() {
+        let cfg_key = format!("branch.{branch_name}.aetherBase");
+        if let Ok(out) = git_output(wt_str, &["config", "--local", "--get", &cfg_key], "config").await
+        {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !sha.is_empty() {
+                return sha;
+            }
+        }
+    }
+    "HEAD".to_string()
+}
+
+pub async fn worktree_diff_summary(worktree_path: &Path) -> Result<(String, usize), String> {
+    let wt_str = git_cli_path(worktree_path);
+    let add_out = git_output(&wt_str, &["add", "-A"], "add").await?;
+    ensure_success(&add_out, "add")?;
+    let base_ref = resolve_worktree_base_ref(&wt_str, None).await;
+    let names_out = git_output(&wt_str, &["diff", "--cached", "--name-only", &base_ref], "diff").await?;
+    ensure_success(&names_out, "diff")?;
+    let changed_count = String::from_utf8_lossy(&names_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    if changed_count == 0 {
+        return Ok((String::new(), 0));
+    }
+    let diff_out = git_output(&wt_str, &["diff", "--cached", &base_ref], "diff").await?;
+    ensure_success(&diff_out, "diff")?;
+    let mut diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+    if diff.len() > 512 * 1024 {
+        let mut end = 512 * 1024;
+        while !diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff.truncate(end);
+        diff.push_str("\n… [diff truncated at 512 KiB]");
+    }
+    Ok((diff, changed_count))
+}
+
+pub async fn apply_subagent_worktree(
+    repo_root: &str,
+    worktree_path: &str,
+    branch: &str,
+) -> Result<String, String> {
+    let (canon_repo, canon_wt, branch_name) =
+        validate_subagent_worktree(repo_root, worktree_path, branch)?;
+    let wt_str = git_cli_path(&canon_wt);
+    let add_out = git_output(&wt_str, &["add", "-A"], "add").await?;
+    ensure_success(&add_out, "add")?;
+    let base_ref = resolve_worktree_base_ref(&wt_str, Some(&branch_name)).await;
+    let patch_out = git_output(&wt_str, &["diff", "--cached", "--binary", &base_ref], "diff").await?;
+    ensure_success(&patch_out, "diff")?;
+    if patch_out.stdout.is_empty() {
+        discard_subagent_worktree(repo_root, worktree_path, branch).await?;
+        return Ok("Subagent worktree had no diff to apply; cleaned up.".into());
+    }
+
+    let mut apply_cmd = super::create_hidden_command("git");
+    configure_git_environment(&mut apply_cmd);
+    apply_cmd
+        .args(["apply", "--3way", "-"])
+        .current_dir(&canon_repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = apply_cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn git apply: {e}"))?;
+    let mut stdin = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let patch_bytes = patch_out.stdout;
+
+    let run_apply = async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let write_fut = async move {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(&patch_bytes).await;
+                let _ = s.shutdown().await;
+            }
+        };
+        let read_out = async move {
+            let mut buf = Vec::new();
+            if let Some(p) = stdout_pipe {
+                let _ = p.take(64 * 1024).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let read_err = async move {
+            let mut buf = Vec::new();
+            if let Some(p) = stderr_pipe {
+                let _ = p.take(64 * 1024).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (_, _, stderr_buf, status) = tokio::join!(write_fut, read_out, read_err, child.wait());
+        let status = status.map_err(|e| format!("git apply failed: {e}"))?;
+        Ok::<(std::process::ExitStatus, Vec<u8>), String>((status, stderr_buf))
+    };
+
+    let (status, stderr_buf) = tokio::time::timeout(GIT_TIMEOUT, run_apply)
+        .await
+        .map_err(|_| "git apply timed out".to_string())??;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
+        return Err(format!(
+            "Failed to apply subagent worktree patch (worktree preserved at {}): {}",
+            canon_wt.display(),
+            stderr.trim()
+        ));
+    }
+
+    if let Err(cleanup_err) = discard_subagent_worktree(repo_root, &wt_str, &branch_name).await {
+        return Ok(format!(
+            "Applied changes from worktree branch {branch_name} (cleanup warning: {cleanup_err})"
+        ));
+    }
+    Ok(format!("Applied changes from worktree branch {branch_name}"))
+}
+
+pub async fn discard_subagent_worktree(
+    repo_root: &str,
+    worktree_path: &str,
+    branch: &str,
+) -> Result<(), String> {
+    let (canon_repo, canon_wt, branch_name) =
+        validate_subagent_worktree(repo_root, worktree_path, branch)?;
+    let repo_str = git_cli_path(&canon_repo);
+    let wt_str = git_cli_path(&canon_wt);
+    let _ = git_output(&repo_str, &["worktree", "remove", "--force", &wt_str], "worktree remove").await;
+    if canon_wt.exists() {
+        let _ = tokio::fs::remove_dir_all(&canon_wt).await;
+    }
+    let _ = git_output(&repo_str, &["worktree", "prune"], "worktree prune").await;
+    let _ = git_output(&repo_str, &["branch", "-D", &branch_name], "branch delete").await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +1185,72 @@ mod tests {
     async fn empty_commit_message_is_rejected() {
         let err = git_commit("D:\\AetherAgent", "   ").await.unwrap_err();
         assert_eq!(err, "Commit message cannot be empty");
+    }
+
+    #[tokio::test]
+    async fn worktree_create_diff_apply_and_discard_roundtrip() {
+        let root = repo();
+        let cwd = root.to_string_lossy().to_string();
+        let handle = create_subagent_worktree(&cwd, "sub-1234abcd").await.unwrap();
+        assert!(handle.path.is_dir());
+        assert_eq!(handle.branch, "aether/sub-sub-1234abcd");
+
+        std::fs::write(handle.path.join("docs/a.txt"), "worktree edit\n").unwrap();
+        std::fs::write(handle.path.join("docs/wt-new.txt"), "added in wt\n").unwrap();
+
+        let (diff, count) = worktree_diff_summary(&handle.path).await.unwrap();
+        assert_eq!(count, 2);
+        assert!(diff.contains("+worktree edit"));
+        assert!(diff.contains("wt-new.txt"));
+
+        let applied = apply_subagent_worktree(
+            &cwd,
+            &handle.path.to_string_lossy(),
+            &handle.branch,
+        )
+        .await
+        .unwrap();
+        assert!(applied.contains("Applied changes"));
+        assert!(!handle.path.exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/a.txt")).unwrap(),
+            "worktree edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/wt-new.txt")).unwrap(),
+            "added in wt\n"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktree_validation_rejects_parent_wipe_and_preserves_commits() {
+        let root = repo();
+        let cwd = root.to_string_lossy().to_string();
+
+        // Attempting to discard the .aether-agent/worktrees parent itself or a crafted branch must fail.
+        let parent_wt = root.join(".aether-agent").join("worktrees");
+        std::fs::create_dir_all(&parent_wt).unwrap();
+        assert!(discard_subagent_worktree(&cwd, &parent_wt.to_string_lossy(), "aether/sub-evil").await.is_err());
+        assert!(discard_subagent_worktree(&cwd, &root.to_string_lossy(), "main").await.is_err());
+
+        // Committed subagent changes inside a worktree must survive diff + apply!
+        let handle = create_subagent_worktree(&cwd, "sub-commit1").await.unwrap();
+        std::fs::write(handle.path.join("docs/committed.txt"), "committed work\n").unwrap();
+        git_output(&handle.path, &["add", "docs/committed.txt"]);
+        git_output(&handle.path, &["commit", "-m", "subagent commit"]);
+
+        let (diff, count) = worktree_diff_summary(&handle.path).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(diff.contains("+committed work"));
+
+        apply_subagent_worktree(&cwd, &handle.path.to_string_lossy(), &handle.branch)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/committed.txt")).unwrap(),
+            "committed work\n"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

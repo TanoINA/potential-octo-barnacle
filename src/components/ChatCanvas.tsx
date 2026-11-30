@@ -37,7 +37,8 @@ import {
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
-import type { AttachedContext, BackgroundTask, ChatMessage, EffectiveRunConfig, SkillInfo, SubagentProgress, UndoTurnResult, ExecutionMode } from '../types/agent';
+import type { AttachedContext, BackgroundTask, ChatMessage, EffectiveRunConfig, SkillInfo, SubagentProgress, UndoTurnResult, ExecutionMode, ToolApprovalDecision, ToolApprovalRequest } from '../types/agent';
+import { ToolApprovalCard } from './ToolApprovalCard';
 import { MessageRow } from './MessageRow';
 import { AttachmentPreview } from './AttachmentPreview';
 import { ActivityTray } from './ActivityTray';
@@ -57,7 +58,7 @@ const EXECUTION_MODES: Array<{
   {
     id: 'request_review',
     title: 'Request Review',
-    description: 'Write, command, and MCP tools are blocked.',
+    description: 'Pauses for interactive approval before writes, commands, and MCP tools.',
     icon: Eye,
   },
   {
@@ -117,6 +118,9 @@ interface ChatCanvasProps {
   onOpenHistory?: () => void;
   onOpenTools?: () => void;
   onOpenMemory?: () => void;
+  onOpenSchedules?: () => void;
+  onApplyWorktree?: (worktreePath: string, branch: string) => Promise<string | void>;
+  onDiscardWorktree?: (worktreePath: string, branch: string) => Promise<void>;
   onCompactSession?: () => Promise<void>;
   onReviewSession?: () => Promise<boolean>;
   isReviewing?: boolean;
@@ -149,6 +153,8 @@ interface ChatCanvasProps {
   currentSessionId?: string | null;
   workspaceCwd?: string;
   onOpenFolder?: () => void;
+  pendingApprovals?: ToolApprovalRequest[];
+  onRespondApproval?: (approvalId: string, decision: ToolApprovalDecision, note?: string) => void | Promise<void>;
 }
 
 export interface SlashItem {
@@ -273,6 +279,8 @@ const COMMAND_ITEMS: SlashItem[] = [
   },
 ];
 
+const EMPTY_BACKGROUND_TASKS: BackgroundTask[] = [];
+
 const TOOL_ITEMS: SlashItem[] = [
   {
     id: 'tool_tools',
@@ -304,6 +312,14 @@ const TOOL_ITEMS: SlashItem[] = [
     command: '/init',
     description: 'Generate AGENTS.md when no workspace instructions exist',
     usage: 'Generate AGENTS.md if missing\n/init',
+    iconType: 'terminal',
+  },
+  {
+    id: 'tool_schedule',
+    category: 'TOOLS & AGENTS',
+    command: '/schedule',
+    description: 'Open scheduled background automations',
+    usage: 'Manage recurring cron and one-shot tasks\n/schedule',
     iconType: 'terminal',
   },
 ];
@@ -435,6 +451,9 @@ export function ChatCanvas({
   onOpenHistory,
   onOpenTools,
   onOpenMemory,
+  onOpenSchedules,
+  onApplyWorktree,
+  onDiscardWorktree,
   onCompactSession,
   onReviewSession,
   isReviewing = false,
@@ -454,7 +473,7 @@ export function ChatCanvas({
   onToggleArtifacts,
   onListFiles,
   subagents = [],
-  backgroundTasks = [],
+  backgroundTasks = EMPTY_BACKGROUND_TASKS,
   onKillBackgroundTask,
   onRefreshBackgroundTasks,
   activeSkills = [],
@@ -466,6 +485,8 @@ export function ChatCanvas({
   currentSessionId,
   workspaceCwd = '',
   onOpenFolder,
+  pendingApprovals = [],
+  onRespondApproval,
 }: ChatCanvasProps) {
   const draftKey = JSON.stringify([workspaceCwd, currentSessionId]);
   const pendingDraftSelectionRef = useRef<{ key: string; input: string; cursor: number } | null>(null);
@@ -716,8 +737,22 @@ export function ChatCanvas({
   const councilSecondCandidate = councilActiveModel
     ? availableModelsList.find((item) => item.model !== councilActiveModel)
     : undefined;
-  const [fileOptions, setFileOptions] = useState<string[]>([]);
+  const [mentionCategory, setMentionCategory] = useState<'file' | 'session' | 'terminal' | 'rule' | 'mcp'>('file');
+  const [mentionOptions, setMentionOptions] = useState<Array<{
+    id: string;
+    kind: 'file' | 'session' | 'terminal' | 'rule' | 'mcp';
+    label: string;
+    sublabel?: string;
+    path: string;
+    name: string;
+    isDir: boolean;
+    preview?: string;
+  }>>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
+  const backgroundTasksRef = useRef(backgroundTasks);
+  backgroundTasksRef.current = backgroundTasks;
+  const mcpServersRef = useRef(settings?.mcpServers);
+  mcpServersRef.current = settings?.mcpServers;
   const [attachedContexts, setAttachedContexts] = useState<AttachedContext[]>([]);
   type ComposerDraft = {
     input: string;
@@ -1398,6 +1433,16 @@ export function ChatCanvas({
 
   const mentionMatch = useMemo(() => /(?:^|\s)@([^\s@]*)$/.exec(input.slice(0, cursor)), [input, cursor]);
   const mentionQuery = mentionMatch?.[1] || '';
+  const parsedMention = useMemo(() => {
+    const prefixed = /^(file|session|terminal|rule|mcp):(.*)$/i.exec(mentionQuery);
+    if (prefixed) {
+      return {
+        category: prefixed[1].toLowerCase() as 'file' | 'session' | 'terminal' | 'rule' | 'mcp',
+        query: prefixed[2],
+      };
+    }
+    return { category: mentionCategory, query: mentionQuery };
+  }, [mentionQuery, mentionCategory]);
   const mentionOpen = !menuDismissed && Boolean(mentionMatch);
 
   // Auto-scroll active item into view during keyboard navigation
@@ -1417,26 +1462,128 @@ export function ChatCanvas({
 
   useEffect(() => {
     if (!mentionMatch) {
-      setFileOptions([]);
+      setMentionOptions((prev) => (prev.length === 0 ? prev : []));
       setLoadingFiles(false);
       return;
     }
     let active = true;
+    const category = parsedMention.category;
+    const q = parsedMention.query.trim().toLowerCase();
+
+    if (category === 'terminal') {
+      const opts = backgroundTasksRef.current
+        .filter((t) => !q || t.command.toLowerCase().includes(q) || t.id.toLowerCase().includes(q))
+        .slice(0, 20)
+        .map((t) => ({
+          id: t.id,
+          kind: 'terminal' as const,
+          label: t.command || t.id,
+          sublabel: `${t.status} · ${t.id.slice(0, 8)}`,
+          path: `terminal://${t.id}`,
+          name: t.command || t.id,
+          isDir: false,
+          preview: `Terminal task ${t.id} (${t.status}): ${t.command}`,
+        }));
+      setMentionOptions(opts);
+      setLoadingFiles(false);
+      return;
+    }
+
+    if (category === 'mcp') {
+      const opts = (mcpServersRef.current ?? [])
+        .filter((s) => !q || s.name.toLowerCase().includes(q) || s.command.toLowerCase().includes(q) || (s.url || '').toLowerCase().includes(q))
+        .slice(0, 20)
+        .map((s) => ({
+          id: s.id,
+          kind: 'mcp' as const,
+          label: s.name,
+          sublabel: `${s.transport || 'stdio'}${s.enabled ? '' : ' · disabled'}`,
+          path: `mcp://${s.id}`,
+          name: s.name,
+          isDir: false,
+          preview: `MCP server "${s.name}" (${s.transport || 'stdio'}): ${s.url || s.command}`,
+        }));
+      setMentionOptions(opts);
+      setLoadingFiles(false);
+      return;
+    }
+
+    setMentionOptions([]);
     setLoadingFiles(true);
     const timer = window.setTimeout(() => {
-      onListFiles(mentionQuery, 30).then((files) => {
-        if (active) setFileOptions(files);
-      }).catch(() => {
-        if (active) setFileOptions([]);
-      }).finally(() => {
-        if (active) setLoadingFiles(false);
-      });
+      if (category === 'file') {
+        onListFiles(parsedMention.query, 30).then((files) => {
+          if (!active) return;
+          setMentionOptions(files.map((filePath) => {
+            const normalized = filePath.replace(/\\/g, '/');
+            const name = normalized.split('/').filter(Boolean).pop() || normalized;
+            return {
+              id: `file:${filePath}`,
+              kind: 'file' as const,
+              label: filePath,
+              path: filePath,
+              name,
+              isDir: filePath.endsWith('/') || filePath.endsWith('\\'),
+            };
+          }));
+        }).catch(() => {
+          if (active) setMentionOptions([]);
+        }).finally(() => {
+          if (active) setLoadingFiles(false);
+        });
+      } else if (category === 'session') {
+        invoke<{ id: string; title: string; preview?: string | null }[]>('list_sessions').then((list) => {
+          if (!active) return;
+          setMentionOptions(
+            list
+              .filter((s) => !q || s.title.toLowerCase().includes(q) || s.id.toLowerCase().includes(q))
+              .slice(0, 20)
+              .map((s) => ({
+                id: s.id,
+                kind: 'session' as const,
+                label: s.title || s.id,
+                sublabel: s.preview || undefined,
+                path: `session://${s.id}`,
+                name: s.title || s.id,
+                isDir: false,
+                preview: s.preview || undefined,
+              })),
+          );
+        }).catch(() => {
+          if (active) setMentionOptions([]);
+        }).finally(() => {
+          if (active) setLoadingFiles(false);
+        });
+      } else if (category === 'rule') {
+        invoke<{ name: string; path: string; scope: string; content: string }[]>('list_rules', { workspaceCwd: workspaceCwd || null }).then((rules) => {
+          if (!active) return;
+          setMentionOptions(
+            rules
+              .filter((r) => !q || r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q))
+              .slice(0, 20)
+              .map((r) => ({
+                id: r.path,
+                kind: 'rule' as const,
+                label: r.name,
+                sublabel: r.scope,
+                path: r.path,
+                name: `${r.name} (${r.scope})`,
+                isDir: false,
+                preview: r.content.slice(0, 1200),
+              })),
+          );
+        }).catch(() => {
+          if (active) setMentionOptions([]);
+        }).finally(() => {
+          if (active) setLoadingFiles(false);
+        });
+      }
     }, 120);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [mentionMatch, mentionQuery, onListFiles]);
+  }, [mentionMatch, parsedMention.category, parsedMention.query, onListFiles, workspaceCwd]);
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -1699,6 +1846,11 @@ export function ChatCanvas({
           onOpenMemory();
         }
         break;
+      case '/schedule':
+        if (onOpenSchedules) {
+          onOpenSchedules();
+        }
+        break;
       case '/retry':
         if (onUndoTurn) {
           void onUndoTurn().then(async (undone) => {
@@ -1901,7 +2053,7 @@ export function ChatCanvas({
     clearIfUnchanged(accepted);
   };
 
-  const selectMention = (path: string) => {
+  const selectMention = async (option: (typeof mentionOptions)[number]) => {
     if (!mentionMatch) return;
     const tokenStart = input.slice(0, cursor).lastIndexOf('@');
     if (tokenStart < 0) return;
@@ -1913,30 +2065,60 @@ export function ChatCanvas({
     setCursor(nextCursor);
     setMenuDismissed(true);
 
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      if (textareaRef.current && textareaRef.current.value === next) {
+        textareaRef.current.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+
     const origin = beginAttachments();
     try {
-      const isAbsolute = /^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(path);
-      const normalized = path.replace(/\\/g, '/');
-      const name = normalized.split('/').filter(Boolean).pop() || normalized;
-      const isDir = path.endsWith('/') || path.endsWith('\\');
-      const fullPath = isAbsolute || !workspaceCwd
-        ? path
-        : `${workspaceCwd.replace(/[\\/]+$/, '')}/${normalized.replace(/^[\\/]+/, '')}`;
-      const newAtt: AttachedContext = {
+      if (option.kind === 'file') {
+        const path = option.path;
+        const isAbsolute = /^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(path);
+        const normalized = path.replace(/\\/g, '/');
+        const name = normalized.split('/').filter(Boolean).pop() || normalized;
+        const isDir = path.endsWith('/') || path.endsWith('\\');
+        const fullPath = isAbsolute || !workspaceCwd
+          ? path
+          : `${workspaceCwd.replace(/[\\/]+$/, '')}/${normalized.replace(/^[\\/]+/, '')}`;
+        appendAttachments(origin, [{
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          path: fullPath,
+          name,
+          isDir,
+          kind: 'file',
+        }]);
+        return;
+      }
+
+      let preview = option.preview;
+      if (option.kind === 'session') {
+        try {
+          const page = await invoke<{ data?: { messages?: ChatMessage[] } }>('load_session_page', { sessionId: option.id, limit: 6 });
+          const snippet = (page?.data?.messages ?? [])
+            .slice(-4)
+            .map((m) => `${m.role}: ${(m.content || '').slice(0, 180)}`)
+            .join('\n')
+            .slice(0, 900);
+          if (snippet) preview = snippet;
+        } catch {
+          // Keep metadata preview if session page lookup is unavailable.
+        }
+      }
+
+      appendAttachments(origin, [{
         id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        path: fullPath,
-        name,
-        isDir,
-      };
-      appendAttachments(origin, [newAtt]);
+        path: option.path,
+        name: option.name,
+        isDir: option.isDir,
+        kind: option.kind,
+        preview,
+      }]);
     } finally {
       finishAttachments(origin);
     }
-
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(nextCursor, nextCursor);
-    });
   };
 
   const handleSelectCouncilWinner = useCallback((messageId: string, winner: 'A' | 'B') => {
@@ -1948,7 +2130,7 @@ export function ChatCanvas({
   }, [onSendMessage]);
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    const itemCount = slashOpen ? slashMatches.length : mentionOpen ? fileOptions.length : 0;
+    const itemCount = slashOpen ? slashMatches.length : mentionOpen ? mentionOptions.length : 0;
     if (itemCount > 0 && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
       event.preventDefault();
       const direction = event.key === 'ArrowUp' ? -1 : 1;
@@ -1961,9 +2143,9 @@ export function ChatCanvas({
         handleSelectSlashItem(slashMatches[activeIndex]);
         return;
       }
-      if (mentionOpen && fileOptions[activeIndex]) {
+      if (mentionOpen && mentionOptions[activeIndex]) {
         event.preventDefault();
-        selectMention(fileOptions[activeIndex]);
+        void selectMention(mentionOptions[activeIndex]);
         return;
       }
     }
@@ -1977,8 +2159,8 @@ export function ChatCanvas({
       event.preventDefault();
       if (slashOpen && slashMatches[activeIndex]) {
         handleSelectSlashItem(slashMatches[activeIndex]);
-      } else if (mentionOpen && fileOptions[activeIndex]) {
-        selectMention(fileOptions[activeIndex]);
+      } else if (mentionOpen && mentionOptions[activeIndex]) {
+        void selectMention(mentionOptions[activeIndex]);
       } else {
         send();
       }
@@ -1986,6 +2168,10 @@ export function ChatCanvas({
   };
 
   const activeRunStatus = isHistoryPreview ? null : runStatus;
+  const activeSessionApproval = useMemo(
+    () => (pendingApprovals ?? []).find((item) => !currentSessionId || item.sessionId === currentSessionId) ?? null,
+    [pendingApprovals, currentSessionId],
+  );
   const hasActivity = subagents.length > 0 || backgroundTasks.length > 0 || (isStreaming && activeSkills.length > 0);
   const hasRunStatusBar = Boolean(
     activeRunStatus || (contextUsage && contextUsage.usedTokens > 0 && contextUsage.maxTokens > 0),
@@ -2397,12 +2583,48 @@ export function ChatCanvas({
         )}
         {mentionOpen && (
           <div className="ui-menu absolute bottom-[calc(100%-4px)] left-3 right-3 z-20 mx-auto max-h-64 max-w-3xl overflow-y-auto rounded-lg border border-[var(--stroke-nous)] bg-[var(--ui-bg-elevated)] p-1.5 shadow-nous">
-            <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--ui-text-tertiary)]"><AtSign size={11} /> Workspace files</div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ui-stroke-tertiary)] px-2 pb-1.5 mb-1">
+              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-[var(--ui-text-tertiary)]"><AtSign size={11} /> Context</div>
+              <div className="flex items-center gap-1" role="tablist" aria-label="Mention context categories">
+                {(['file', 'session', 'terminal', 'rule', 'mcp'] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    role="tab"
+                    aria-selected={parsedMention.category === cat}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setMentionCategory(cat);
+                      setActiveIndex(0);
+                      if (mentionMatch) {
+                        const raw = mentionMatch[1] || '';
+                        const prefixed = /^(file|session|terminal|rule|mcp):(.*)$/i.exec(raw);
+                        if (prefixed) {
+                          const start = (mentionMatch.index ?? 0) + mentionMatch[0].indexOf('@');
+                          const replacement = `@${cat}:${prefixed[2]}`;
+                          const next = `${input.slice(0, start)}${replacement}${input.slice(cursor)}`;
+                          const nextCursor = start + replacement.length;
+                          setInput(next);
+                          setCursor(nextCursor);
+                        }
+                      }
+                    }}
+                    className={`rounded px-2 py-0.5 text-[10px] font-medium capitalize transition-colors ${parsedMention.category === cat ? 'bg-[var(--ui-row-active)] text-[var(--ui-text-primary)]' : 'text-[var(--ui-text-tertiary)] hover:bg-[var(--ui-row-hover)]'}`}
+                  >
+                    {cat === 'mcp' ? 'MCP' : `${cat}s`}
+                  </button>
+                ))}
+              </div>
+            </div>
             {loadingFiles && <div className="px-3 py-3 text-xs text-[var(--ui-text-tertiary)]">Searching workspace…</div>}
-            {!loadingFiles && fileOptions.length === 0 && <div className="px-3 py-3 text-xs text-[var(--ui-text-tertiary)]">No matching files</div>}
-            {fileOptions.map((path, index) => (
-              <button key={path} type="button" data-mention-item={index} onClick={() => selectMention(path)} onMouseEnter={() => setActiveIndex(index)} className={`flex w-full items-center gap-2 rounded px-3 py-2 text-left font-mono text-[11px] ${index === activeIndex ? 'bg-[var(--ui-row-active)] text-[var(--ui-text-primary)]' : 'text-[var(--ui-text-tertiary)] hover:bg-[var(--ui-row-hover)]'}`}>
-                <File size={12} className="shrink-0" /><span className="truncate">{path}</span>
+            {!loadingFiles && mentionOptions.length === 0 && <div className="px-3 py-3 text-xs text-[var(--ui-text-tertiary)]">No matching items</div>}
+            {mentionOptions.map((option, index) => (
+              <button key={option.id} type="button" data-mention-item={index} onClick={() => void selectMention(option)} onMouseEnter={() => setActiveIndex(index)} className={`flex w-full items-center justify-between gap-2 rounded px-3 py-2 text-left font-mono text-[11px] ${index === activeIndex ? 'bg-[var(--ui-row-active)] text-[var(--ui-text-primary)]' : 'text-[var(--ui-text-tertiary)] hover:bg-[var(--ui-row-hover)]'}`}>
+                <span className="flex min-w-0 items-center gap-2">
+                  <File size={12} className="shrink-0" />
+                  <span className="truncate">{option.label}</span>
+                </span>
+                {option.sublabel && <span className="shrink-0 truncate max-w-[180px] text-[10px] opacity-75">{option.sublabel}</span>}
               </button>
             ))}
           </div>
@@ -2424,6 +2646,15 @@ export function ChatCanvas({
           </div>
         )}
 
+        {activeSessionApproval && onRespondApproval && (
+          <ToolApprovalCard
+            key={activeSessionApproval.approvalId}
+            request={activeSessionApproval}
+            hasWorkspace={Boolean(workspaceCwd && workspaceCwd.trim())}
+            onRespond={onRespondApproval}
+          />
+        )}
+
         {isStatusStackVisible && (
           <div
             data-testid="status-stack-card"
@@ -2438,6 +2669,8 @@ export function ChatCanvas({
               onSelectArtifact={onSelectArtifact}
               onKillTask={onKillBackgroundTask}
               onRefreshTasks={onRefreshBackgroundTasks}
+              onApplyWorktree={onApplyWorktree}
+              onDiscardWorktree={onDiscardWorktree}
             />
 
             {queuedPrompts.length > 0 && (
@@ -2577,7 +2810,10 @@ export function ChatCanvas({
                       ? [councilModelA.model, councilModelB.model].find((model) => /^(deepseek-chat|deepseek-reasoner)$/i.test(model.trim())) ?? councilModelA.model
                       : effectiveConfig?.provider.model}
                   />
-                  <span className="max-w-[200px] truncate" title={att.path}>{att.name}</span>
+                  {att.kind && att.kind !== 'file' && (
+                    <span className="rounded bg-[#21262d] px-1 py-0.2 text-[9px] uppercase text-[#8b949e]">{att.kind}</span>
+                  )}
+                  <span className="max-w-[200px] truncate" title={att.preview || att.path}>{att.name}</span>
                   <button
                     type="button"
                     onClick={() => { invalidateAttachments(); setAttachedContexts((prev) => prev.filter((item) => item.id !== att.id)); }}

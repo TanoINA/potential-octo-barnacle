@@ -34,12 +34,13 @@ pub enum ToolEvent {
 
 pub type ToolEventSink = Arc<dyn Fn(ToolEvent) + Send + Sync>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ToolContext {
     pub session_id: String,
     pub cwd: String,
     pub cancel: CancellationToken,
     pub sink: Option<ToolEventSink>,
+    pub policy: Option<super::policy::EffectivePolicy>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -293,6 +294,11 @@ pub fn get_agent_tools() -> serde_json::Value {
                         "max_turns": {
                             "type": "integer",
                             "description": "Optional maximum investigation turns (5-100, default: 25). Set higher (e.g. 40-60) for broad codebase audits, deep refactoring, or multi-file research."
+                        },
+                        "isolation": {
+                            "type": "string",
+                            "enum": ["inherit", "worktree"],
+                            "description": "Workspace mode: 'inherit' shares the active folder; 'worktree' gives this subagent an isolated temporary git worktree so parallel file edits never collide."
                         }
                     },
                     "required": ["role", "task"]
@@ -363,6 +369,97 @@ pub fn get_agent_tools() -> serde_json::Value {
                     "required": ["questions"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "manage_schedule",
+                "description": "Manage recurring cron jobs and one-shot delayed schedules: 'list', 'create', 'toggle', 'delete', or 'run_now'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "create", "toggle", "delete", "run_now"]
+                        },
+                        "id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "cron": { "type": "string", "description": "5-field cron expression (e.g. '0 9 * * 1') or @hourly/@daily/@weekly" },
+                        "runAtIso": { "type": "string", "description": "RFC3339 timestamp for one-shot schedules" },
+                        "prompt": { "type": "string" },
+                        "executionMode": { "type": "string", "enum": ["request_review", "default", "auto", "turbo"] },
+                        "enabled": { "type": "boolean" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_navigate",
+                "description": "Open or navigate the session headless Chromium browser to an HTTP/HTTPS URL (blocks private LAN/metadata IPs, allows localhost dev servers unless denylisted).",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_snapshot",
+                "description": "Inspect the current browser page: returns URL, title, indexed interactive element refs ([e1], [e2], ...), and bounded visible text.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_click",
+                "description": "Click an element on the current page by ref token (e.g. 'e1') or CSS selector.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "target": { "type": "string" } },
+                    "required": ["target"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_type",
+                "description": "Type text into an input/textarea by ref token (e.g. 'e2') or CSS selector, optionally submitting its form.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "text": { "type": "string" },
+                        "submit": { "type": "boolean" }
+                    },
+                    "required": ["target", "text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_screenshot",
+                "description": "Capture a PNG screenshot of the active page and attach it as an image artifact.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "fullPage": { "type": "boolean" } }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_close",
+                "description": "Close the current session headless browser and delete its temporary profile.",
+                "parameters": { "type": "object", "properties": {} }
+            }
         }
     ]);
     tools.as_array_mut().expect("static tool array").extend(
@@ -393,17 +490,23 @@ pub async fn execute_tool(
         };
     }
     let result = match name {
-        "read_file" => read_file(args, &context.cwd).await,
-        "write_file" => write_file(args, &context.cwd).await,
-        "edit_file" => edit_file(args, &context.cwd).await,
-        "list_directory" => list_directory(args, &context.cwd, &context.cancel).await,
-        "search_files" => search_files(args, &context.cwd, &context.cancel).await,
+        "read_file" => read_file(args, context).await,
+        "write_file" => write_file(args, context).await,
+        "edit_file" => edit_file(args, context).await,
+        "list_directory" => list_directory(args, context).await,
+        "search_files" => search_files(args, context).await,
         "run_command" => run_command(args, context).await,
         "manage_task" => manage_task(args, context).await,
         "fetch_web_page" => fetch_web_page(args, context).await,
         "search_web" => search_web(args, context).await,
         "learn_skill" => learn_skill(args, context).await,
         "ask_question" => ask_question(args).await,
+        "browser_navigate" => super::browser::browser_navigate(args, context).await,
+        "browser_snapshot" => super::browser::browser_snapshot(context).await,
+        "browser_click" => super::browser::browser_click(args, context).await,
+        "browser_type" => super::browser::browser_type(args, context).await,
+        "browser_screenshot" => super::browser::browser_screenshot(args, context).await,
+        "browser_close" => super::browser::browser_close(context).await,
         _ => Err(format!("Unknown tool: {name}")),
     };
     result.unwrap_or_else(ToolExecutionResult::failure)
@@ -421,7 +524,7 @@ fn optional_string<'a>(args: &'a serde_json::Value, camel: &str, snake: &str) ->
         .or_else(|| args.get(snake).and_then(|value| value.as_str()))
 }
 
-fn new_artifact(
+pub(super) fn new_artifact(
     title: String,
     artifact_type: &str,
     language: Option<String>,
@@ -454,9 +557,9 @@ fn bounded_chars(content: &str, limit: usize) -> (String, bool) {
     )
 }
 
-async fn read_file(args: &serde_json::Value, cwd: &str) -> Result<ToolExecutionResult, String> {
+async fn read_file(args: &serde_json::Value, context: &ToolContext) -> Result<ToolExecutionResult, String> {
     let requested = required_string(args, "path")?;
-    let path = resolve_workspace_path(cwd, requested)?;
+    let path = resolve_allowed_path(&context.cwd, requested, context.policy.as_ref())?;
     let metadata = tokio::fs::metadata(&path)
         .await
         .map_err(|error| format!("Cannot stat {}: {error}", path.display()))?;
@@ -652,14 +755,15 @@ async fn guarded_atomic_write(
     super::storage::atomic_write(path, bytes).await
 }
 
-async fn write_file(args: &serde_json::Value, cwd: &str) -> Result<ToolExecutionResult, String> {
-    let path = resolve_workspace_path(cwd, required_string(args, "path")?)?;
+async fn write_file(args: &serde_json::Value, context: &ToolContext) -> Result<ToolExecutionResult, String> {
+    let path = resolve_allowed_path(&context.cwd, required_string(args, "path")?, context.policy.as_ref())?;
     let content = required_string(args, "content")?;
     if content.len() > MAX_FILE_BYTES as usize {
         return Err("write_file content exceeds 10 MiB".into());
     }
     let _mutation = lock_file_mutation(&path).await?;
-    let rel_path = workspace_relative_path(cwd, &path)?;
+    let rel_path = workspace_relative_path(&context.cwd, &path)
+        .unwrap_or_else(|_| path.to_string_lossy().to_string());
     let previous = read_existing_text(&path).await?;
     let (additions, deletions) = diff_line_stats(previous.as_deref().unwrap_or(""), content);
     guarded_atomic_write(&path, content.as_bytes(), previous.as_deref()).await?;
@@ -712,8 +816,8 @@ tokio::task_local! {
     static EDIT_DIFF_BUILDS: std::cell::Cell<usize>;
 }
 
-async fn edit_file(args: &serde_json::Value, cwd: &str) -> Result<ToolExecutionResult, String> {
-    let path = resolve_workspace_path(cwd, required_string(args, "path")?)?;
+async fn edit_file(args: &serde_json::Value, context: &ToolContext) -> Result<ToolExecutionResult, String> {
+    let path = resolve_allowed_path(&context.cwd, required_string(args, "path")?, context.policy.as_ref())?;
     let old = optional_string(args, "oldString", "old_string").ok_or("Missing oldString")?;
     let new = optional_string(args, "newString", "new_string").ok_or("Missing newString")?;
     if old.is_empty() {
@@ -782,7 +886,8 @@ async fn edit_file(args: &serde_json::Value, cwd: &str) -> Result<ToolExecutionR
             similar::ChangeTag::Equal => {}
         }
     }
-    let rel_path = workspace_relative_path(cwd, &path)?;
+    let rel_path = workspace_relative_path(&context.cwd, &path)
+        .unwrap_or_else(|_| path.to_string_lossy().to_string());
     guarded_atomic_write(&path, updated.as_bytes(), Some(&original)).await?;
     let artifact = new_artifact(
         format!("Diff: {filename}"),
@@ -809,12 +914,13 @@ async fn edit_file(args: &serde_json::Value, cwd: &str) -> Result<ToolExecutionR
 
 async fn list_directory(
     args: &serde_json::Value,
-    cwd: &str,
-    cancel: &CancellationToken,
+    context: &ToolContext,
 ) -> Result<ToolExecutionResult, String> {
-    let path = resolve_workspace_path(
-        cwd,
+    let cancel = &context.cancel;
+    let path = resolve_allowed_path(
+        &context.cwd,
         args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+        context.policy.as_ref(),
     )?;
     if !path.is_dir() {
         return Err(format!("Not a directory: {}", path.display()));
@@ -906,13 +1012,14 @@ async fn list_directory(
 
 async fn search_files(
     args: &serde_json::Value,
-    cwd: &str,
-    cancel: &CancellationToken,
+    context: &ToolContext,
 ) -> Result<ToolExecutionResult, String> {
+    let cancel = &context.cancel;
     let pattern = required_string(args, "pattern")?.to_string();
-    let path = resolve_workspace_path(
-        cwd,
+    let path = resolve_allowed_path(
+        &context.cwd,
         args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+        context.policy.as_ref(),
     )?;
     let case_sensitive = args
         .get("caseSensitive")
@@ -1538,8 +1645,22 @@ async fn fetch_web_page(
         .user_agent("AetherAgent/0.2")
         .build()
         .map_err(|error| error.to_string())?;
+    let initial_host = current.host_str().map(str::to_ascii_lowercase);
     let mut response = None;
-    for _ in 0..=5 {
+    for hop in 0..=5 {
+        if let Some(policy) = &context.policy {
+            policy.check_url_allowed(&current)?;
+            if hop > 0
+                && policy.security.internet_policy == super::policy::AccessPolicy::Ask
+                && current.host_str().map(str::to_ascii_lowercase) != initial_host
+                && !policy.is_domain_allowlisted(current.host_str().unwrap_or_default())
+            {
+                return Err(format!(
+                    "Redirect to unapproved host '{}' blocked by internet policy (ask)",
+                    current.host_str().unwrap_or_default()
+                ));
+            }
+        }
         validate_public_url(&current).await?;
         let next = tokio::select! {
             _ = context.cancel.cancelled() => return Ok(ToolExecutionResult { output: "Web fetch cancelled".into(), artifact: None, success: false, cancelled: true, ..Default::default() }),
@@ -1573,10 +1694,10 @@ async fn fetch_web_page(
     let Some(bytes) = read_limited_response_bytes(response, MAX_WEB_BYTES, &context.cancel)
         .await
         .map_err(|err| {
-            if err.contains("exceeds") {
+            if err.contains("exceeds") || err.contains("limit") {
                 "Web page exceeds 5 MiB".to_string()
             } else {
-                "Web page exceeded the 5 MiB response limit".to_string()
+                err
             }
         })?
     else {
@@ -1680,20 +1801,32 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     }
 }
 
-fn public_http_client_builder() -> reqwest::ClientBuilder {
+fn public_http_client_builder_with_policy(
+    policy: Option<&super::policy::EffectivePolicy>,
+) -> reqwest::ClientBuilder {
+    let policy_owned = policy.cloned();
     reqwest::Client::builder()
         // A proxy could resolve the hostname elsewhere and bypass our address checks.
         .no_proxy()
         .dns_resolver(Arc::new(PublicDnsResolver))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.error("Too many redirects");
+            }
+            if let Some(pol) = &policy_owned {
+                if let Err(err) = pol.check_url_allowed(attempt.url()) {
+                    return attempt.error(err);
+                }
             }
             match validate_public_target(attempt.url()) {
                 Ok(()) => attempt.follow(),
                 Err(error) => attempt.error(error),
             }
         }))
+}
+
+fn public_http_client_builder() -> reqwest::ClientBuilder {
+    public_http_client_builder_with_policy(None)
 }
 
 fn validate_public_target(url: &Url) -> Result<(), String> {
@@ -1713,7 +1846,7 @@ fn validate_public_target(url: &Url) -> Result<(), String> {
     }
 }
 
-async fn validate_public_url(url: &Url) -> Result<(), String> {
+pub(super) async fn validate_public_url(url: &Url) -> Result<(), String> {
     validate_public_target(url)?;
     if let Some(url::Host::Domain(host)) = url.host() {
         let _addresses = reqwest::dns::Resolve::resolve(
@@ -1959,6 +2092,11 @@ async fn quick_fetch_snippet(
     let Ok(url) = Url::parse(url_str) else {
         return Ok(String::new());
     };
+    if let Some(policy) = &context.policy {
+        if policy.check_url_allowed(&url).is_err() {
+            return Ok(String::new());
+        }
+    }
     if validate_public_url(&url).await.is_err() {
         return Ok(String::new());
     }
@@ -1995,17 +2133,40 @@ async fn search_web(
     if query.is_empty() {
         return Err("Search query cannot be empty".into());
     }
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5)
-        .clamp(1, 10) as usize;
-
     let domain = args
         .get("domain")
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
+    if let Some(dom) = domain {
+        let host_only = dom
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if host_only.is_empty()
+            || host_only.chars().any(|c| c.is_whitespace())
+            || Url::parse(&format!("https://{host_only}/")).is_err()
+        {
+            return Err(format!("Invalid domain filter: {dom}"));
+        }
+        if let Some(policy) = &context.policy {
+            let u = Url::parse(&format!("https://{host_only}/"))
+                .map_err(|e| format!("Invalid domain filter: {e}"))?;
+            policy.check_url_allowed(&u)?;
+        }
+    }
+    if let Some(policy) = &context.policy {
+        if policy.security.internet_policy == super::policy::AccessPolicy::Deny {
+            return Err("Blocked by internet access policy (deny)".into());
+        }
+    }
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .clamp(1, 10) as usize;
 
     let effective_query = if let Some(dom) = domain {
         format!("{query} site:{dom}")
@@ -2020,7 +2181,7 @@ async fn search_web(
 
     let encoded_query =
         url::form_urlencoded::byte_serialize(effective_query.as_bytes()).collect::<String>();
-    let client = public_http_client_builder()
+    let client = public_http_client_builder_with_policy(context.policy.as_ref())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -2288,10 +2449,43 @@ pub(super) fn workspace_relative_path(cwd: &str, path: &Path) -> Result<String, 
         .map_err(|_| "Resolved path cannot be made relative to the active workspace".into())
 }
 
-pub fn resolve_workspace_path(cwd: &str, requested: &str) -> Result<PathBuf, String> {
-    if requested.contains('\0') || requested.starts_with(r"\\?\") || requested.starts_with(r"\\.\")
+pub fn resolve_allowed_path(
+    cwd: &str,
+    requested: &str,
+    policy: Option<&super::policy::EffectivePolicy>,
+) -> Result<PathBuf, String> {
+    let err = match resolve_workspace_path(cwd, requested) {
+        Ok(path) => return Ok(path),
+        Err(e) => e,
+    };
+    let Some(pol) = policy else {
+        return Err(err);
+    };
+    if pol.security.non_workspace_file_access == super::policy::AccessPolicy::Deny
+        || pol.security.allowed_extra_paths.is_empty()
     {
-        return Err("NT device/namespace paths are not allowed".into());
+        return Err(err);
+    }
+    let raw = Path::new(requested);
+    if !raw.is_absolute()
+        || requested.contains('\0')
+        || requested.starts_with(r"\\")
+        || requested.starts_with("//")
+        || raw.components().any(|p| matches!(p, Component::ParentDir))
+    {
+        return Err(err);
+    }
+    for root_str in &pol.security.allowed_extra_paths {
+        if let Ok(resolved) = resolve_workspace_path(root_str, requested) {
+            return Ok(resolved);
+        }
+    }
+    Err(err)
+}
+
+pub fn resolve_workspace_path(cwd: &str, requested: &str) -> Result<PathBuf, String> {
+    if requested.contains('\0') || requested.starts_with(r"\\") || requested.starts_with("//") {
+        return Err("UNC, network, and NT device/namespace paths are not allowed".into());
     }
     if cwd.trim().is_empty() {
         return Err(
@@ -2474,6 +2668,16 @@ mod tests {
         path
     }
 
+    fn test_ctx(cwd: impl AsRef<str>) -> ToolContext {
+        ToolContext {
+            session_id: "test-session".into(),
+            cwd: cwd.as_ref().to_string(),
+            cancel: CancellationToken::new(),
+            sink: None,
+            policy: None,
+        }
+    }
+
     #[tokio::test]
     async fn nested_mutations_report_workspace_relative_path() {
         let root = workspace();
@@ -2483,14 +2687,14 @@ mod tests {
         let cwd = root.to_string_lossy();
         let written = write_file(
             &serde_json::json!({"path":"src/config.ts","content":"first"}),
-            &cwd,
+            &test_ctx(&cwd),
         )
         .await
         .unwrap();
         assert_eq!(written.files_changed.unwrap()[0].path, "src/config.ts");
         let edited = edit_file(
             &serde_json::json!({"path":"src/config.ts","oldString":"first","newString":"second"}),
-            &cwd,
+            &test_ctx(&cwd),
         )
         .await
         .unwrap();
@@ -2513,7 +2717,7 @@ mod tests {
         let mut editing = tokio::spawn(async move {
             edit_file(
                 &serde_json::json!({"path":"shared.txt","oldString":"two","newString":"three"}),
-                &cwd,
+                &test_ctx(&cwd),
             )
             .await
         });
@@ -2529,7 +2733,8 @@ mod tests {
         let cwd = root.to_string_lossy();
         let a = serde_json::json!({"path":"shared.txt","oldString":"updated","newString":"first"});
         let b = serde_json::json!({"path":"shared.txt","oldString":"three","newString":"second"});
-        let (a, b) = tokio::join!(edit_file(&a, &cwd), edit_file(&b, &cwd));
+        let ctx = test_ctx(&cwd);
+        let (a, b) = tokio::join!(edit_file(&a, &ctx), edit_file(&b, &ctx));
         a.unwrap();
         b.unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first second");
@@ -2622,7 +2827,7 @@ mod tests {
             });
             let (result, builds) = EDIT_DIFF_BUILDS
                 .scope(std::cell::Cell::new(0), async {
-                    let result = edit_file(&args, &root.to_string_lossy()).await.unwrap();
+                    let result = edit_file(&args, &test_ctx(root.to_string_lossy())).await.unwrap();
                     (result, EDIT_DIFF_BUILDS.with(std::cell::Cell::get))
                 })
                 .await;
@@ -2671,7 +2876,7 @@ mod tests {
         });
         let attempt = tokio::spawn(async move {
             let result = FORBID_EDIT_ALLOCATION
-                .scope(true, edit_file(&args, &root.to_string_lossy()))
+                .scope(true, edit_file(&args, &test_ctx(root.to_string_lossy())))
                 .await;
             (root, result)
         })
@@ -2693,7 +2898,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
         let result = edit_file(
             &serde_json::json!({"path":"a.txt","oldString":"two","newString":"three"}),
-            &root.to_string_lossy(),
+            &test_ctx(root.to_string_lossy()),
         )
         .await
         .unwrap();
@@ -2711,7 +2916,7 @@ mod tests {
         std::fs::write(root.join("empty.txt"), "").unwrap();
         let result = read_file(
             &serde_json::json!({"path":"empty.txt"}),
-            &root.to_string_lossy(),
+            &test_ctx(root.to_string_lossy()),
         )
         .await
         .unwrap();
@@ -2760,6 +2965,7 @@ mod tests {
             cwd: root.to_string_lossy().to_string(),
             cancel: CancellationToken::new(),
             sink: None,
+            ..Default::default()
         };
         let command = if cfg!(windows) {
             "Start-Sleep -Seconds 30"
@@ -2805,6 +3011,7 @@ mod tests {
             cwd: root.to_string_lossy().to_string(),
             cancel: CancellationToken::new(),
             sink: None,
+            ..Default::default()
         };
         let command = if cfg!(windows) {
             "Start-Sleep -Seconds 30"
@@ -2845,6 +3052,7 @@ mod tests {
             cwd: root.to_string_lossy().to_string(),
             cancel: cancel.clone(),
             sink: None,
+            ..Default::default()
         };
         let command = if cfg!(windows) {
             "Start-Sleep -Seconds 30"
@@ -2904,6 +3112,7 @@ mod tests {
                     captured.lock().unwrap().push(delta);
                 }
             })),
+            ..Default::default()
         };
         let result = run_command(
             &serde_json::json!({"command":"Write-Output 'hello-aether'","timeoutSeconds":20}),
@@ -2926,6 +3135,7 @@ mod tests {
             cwd: root.to_string_lossy().to_string(),
             cancel: CancellationToken::new(),
             sink: None,
+            ..Default::default()
         };
         let result = run_command(
             &serde_json::json!({
@@ -2952,6 +3162,7 @@ mod tests {
             cwd: root.to_string_lossy().to_string(),
             cancel: cancel.clone(),
             sink: None,
+            ..Default::default()
         };
         let task = tokio::spawn(async move {
             run_command(&serde_json::json!({"command":"Start-Sleep -Seconds 30; Write-Output 'unreachable'","timeoutSeconds":60}), &context).await
@@ -3067,6 +3278,7 @@ mod tests {
             cwd: root.to_string_lossy().to_string(),
             cancel,
             sink: None,
+            ..Default::default()
         };
 
         let cmd = if cfg!(windows) {
@@ -3169,7 +3381,7 @@ mod tests {
         std::fs::write(root.join("w.txt"), "a\nb\nc\n").unwrap();
         let result = write_file(
             &serde_json::json!({"path":"w.txt","content":"a\n"}),
-            &root.to_string_lossy(),
+            &test_ctx(root.to_string_lossy()),
         )
         .await
         .unwrap();
@@ -3181,7 +3393,7 @@ mod tests {
         assert_eq!(stats[0].deletions, 2, "two overwritten lines are deletions");
         let empty = write_file(
             &serde_json::json!({"path":"e.txt","content":""}),
-            &root.to_string_lossy(),
+            &test_ctx(root.to_string_lossy()),
         )
         .await
         .unwrap();
@@ -3385,5 +3597,15 @@ mod tests {
         assert!(summary
             .contains("Description: Build smaller, faster, and more secure desktop applications."));
         assert!(summary.contains("OG Description: Official guides for Tauri v2 framework."));
+    }
+
+    #[test]
+    fn resolve_workspace_and_allowed_path_reject_unc_paths() {
+        let root = workspace();
+        let cwd = root.to_string_lossy().to_string();
+        assert!(resolve_workspace_path(&cwd, r"\\127.0.0.1\c$\Windows\win.ini").is_err());
+        assert!(resolve_workspace_path(&cwd, "//127.0.0.1/share/file.txt").is_err());
+        assert!(resolve_allowed_path(&cwd, r"\\evil.example\share\secret", None).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

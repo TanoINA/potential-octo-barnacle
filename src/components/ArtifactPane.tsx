@@ -18,6 +18,8 @@ interface ArtifactPaneProps {
   width?: number;
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp|gif);base64,/i;
+
 function matchesTab(artifact: Artifact, tab: ViewerTab): boolean {
   if (tab === 'shell') return false;
   if (tab === 'diff') return artifact.type === 'diff';
@@ -69,7 +71,16 @@ export function ArtifactPane({ artifacts, activeArtifactId, onSelectArtifact, on
 
   const tabArtifacts = useMemo(() => artifacts.filter((artifact) => matchesTab(artifact, tab)), [artifacts, tab]);
   const active = tabArtifacts.find((artifact) => artifact.id === activeArtifactId) || tabArtifacts[0] || null;
-  const lines = useMemo(() => active?.content.split('\n') || [], [active?.content]);
+  const lines = useMemo(() => {
+    if (!active?.content) return [];
+    if (active.type === 'image' && SAFE_DATA_IMAGE_RE.test(active.content) && active.content.length > 2048) {
+      return [
+        `${active.content.slice(0, 128)}…`,
+        `[Base64 image data omitted in Raw view — ${(active.content.length / 1024).toFixed(1)} KiB; use Copy to copy full data URI]`,
+      ];
+    }
+    return active.content.split('\n');
+  }, [active?.content, active?.type]);
   const virtualizer = useVirtualizer({
     count: lines.length,
     getScrollElement: () => scrollRef.current,
@@ -240,6 +251,18 @@ export function ArtifactPane({ artifacts, activeArtifactId, onSelectArtifact, on
       ) : tab === 'code' && codeViewMode === 'preview' && active ? (
         (() => {
           const contentTrimmed = (active.content || '').trim();
+          const isImage = active.type === 'image' && SAFE_DATA_IMAGE_RE.test(active.content);
+          if (isImage) {
+            return (
+              <div className="flex min-h-0 flex-1 w-full items-center justify-center overflow-auto bg-[#0d1117] p-4">
+                <img
+                  src={active.content}
+                  alt={active.title || 'Screenshot preview'}
+                  className="max-h-full max-w-full rounded border border-[#30363d] object-contain"
+                />
+              </div>
+            );
+          }
           const isHtml =
             active.language === 'html' ||
             active.filePath?.endsWith('.html') ||
@@ -252,7 +275,7 @@ export function ArtifactPane({ artifacts, activeArtifactId, onSelectArtifact, on
 
           if (isHtml) {
             return (
-              <div className="h-full w-full bg-white">
+              <div className="min-h-0 flex-1 w-full bg-white">
                 <iframe
                   title={active.title || 'HTML preview'}
                   srcDoc={active.content}
@@ -265,7 +288,7 @@ export function ArtifactPane({ artifacts, activeArtifactId, onSelectArtifact, on
 
           if (isSvg) {
             return (
-              <div className="h-full w-full bg-[#0d1117]">
+              <div className="min-h-0 flex-1 w-full bg-[#0d1117]">
                 <iframe
                   title={active.title || 'SVG preview'}
                   srcDoc={svgPreviewDoc(active.content)}

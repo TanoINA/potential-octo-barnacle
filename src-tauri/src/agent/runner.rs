@@ -15,7 +15,7 @@ use super::types::{
     ToolEventData,
 };
 use futures_util::{stream, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -53,6 +53,154 @@ where
         .buffered(TOOL_BATCH_CONCURRENCY)
         .collect()
         .await
+}
+
+async fn await_tool_approval(
+    approvals: &Arc<Mutex<HashMap<String, PendingApproval>>>,
+    session_grants: &Arc<Mutex<HashSet<String>>>,
+    emitter: &EmitterContext,
+    workspace_cwd: &str,
+    prep: &PreparedCall,
+    started_at: i64,
+    is_mcp: bool,
+    ask: (&str, &str, &str, Option<String>),
+    cancel: &CancellationToken,
+) -> Result<(), ToolExecutionResult> {
+    let (summary, detail, risk_level, suggested_pattern) = ask;
+    let approval_id = format!("apr-{}", Uuid::new_v4());
+    emitter.tool(ToolCallItem {
+        id: prep.ui_id.clone(),
+        name: prep.function_name.clone(),
+        args: prep.args.clone(),
+        status: "pending".into(),
+        result: Some(summary.to_string()),
+        artifact_id: None,
+        arguments_raw: Some(prep.arguments_raw.clone()),
+        started_at: Some(started_at),
+        ..Default::default()
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut map) = approvals.lock() {
+        map.insert(
+            approval_id.clone(),
+            PendingApproval {
+                run_id: emitter.run_id.clone(),
+                tx,
+            },
+        );
+    }
+    emitter.approval_request(super::policy::ApprovalRequestData {
+        run_id: emitter.run_id.clone(),
+        session_id: emitter.session_id.clone(),
+        approval_id: approval_id.clone(),
+        tool_name: prep.function_name.clone(),
+        summary: summary.to_string(),
+        detail: detail.to_string(),
+        risk_level: risk_level.to_string(),
+        suggested_pattern: suggested_pattern.clone(),
+        is_mcp,
+    });
+
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            if let Ok(mut map) = approvals.lock() {
+                map.remove(&approval_id);
+            }
+            emitter.approval_resolved(super::policy::ApprovalResolvedData {
+                run_id: emitter.run_id.clone(),
+                session_id: emitter.session_id.clone(),
+                approval_id,
+                decision: super::policy::ToolApprovalDecision::Deny,
+            });
+            return Err(ToolExecutionResult {
+                output: "Cancelled while awaiting approval".into(),
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        res = rx => match res {
+            Ok(resp) => resp,
+            Err(_) => {
+                if let Ok(mut map) = approvals.lock() {
+                    map.remove(&approval_id);
+                }
+                emitter.approval_resolved(super::policy::ApprovalResolvedData {
+                    run_id: emitter.run_id.clone(),
+                    session_id: emitter.session_id.clone(),
+                    approval_id,
+                    decision: super::policy::ToolApprovalDecision::Deny,
+                });
+                return Err(ToolExecutionResult {
+                    output: "Approval request closed before response".into(),
+                    cancelled: cancel.is_cancelled(),
+                    ..Default::default()
+                });
+            }
+        }
+    };
+
+    emitter.approval_resolved(super::policy::ApprovalResolvedData {
+        run_id: emitter.run_id.clone(),
+        session_id: emitter.session_id.clone(),
+        approval_id,
+        decision: response.decision,
+    });
+
+    match response.decision {
+        super::policy::ToolApprovalDecision::AllowOnce => {}
+        super::policy::ToolApprovalDecision::AllowSession => {
+            if let Ok(mut grants) = session_grants.lock() {
+                grants.insert(super::policy::grant_key_for_call(
+                    &prep.function_name,
+                    &prep.args,
+                ));
+            }
+        }
+        super::policy::ToolApprovalDecision::AlwaysAllowWorkspace => {
+            if let Ok(mut grants) = session_grants.lock() {
+                grants.insert(super::policy::grant_key_for_call(
+                    &prep.function_name,
+                    &prep.args,
+                ));
+                if let Some(pat) = suggested_pattern.as_deref() {
+                    grants.insert(format!("pat:{pat}"));
+                }
+            }
+            if let Some(pat) = suggested_pattern {
+                if let Err(error) =
+                    super::policy::append_workspace_allowlist_pattern(workspace_cwd, &pat).await
+                {
+                    eprintln!("Could not persist workspace allowlist rule: {error}");
+                }
+            }
+        }
+        super::policy::ToolApprovalDecision::Deny => {
+            let note = response
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            return Err(ToolExecutionResult::failure(format!(
+                "Tool '{}' denied by operator{note}",
+                prep.function_name
+            )));
+        }
+    }
+
+    emitter.tool(ToolCallItem {
+        id: prep.ui_id.clone(),
+        name: prep.function_name.clone(),
+        args: prep.args.clone(),
+        status: "running".into(),
+        artifact_id: None,
+        arguments_raw: Some(prep.arguments_raw.clone()),
+        started_at: Some(started_at),
+        ..Default::default()
+    });
+    Ok(())
 }
 
 struct PreparedCall {
@@ -208,6 +356,12 @@ impl EmitterContext {
                 },
             ));
         }
+    }
+    fn approval_request(&self, data: super::policy::ApprovalRequestData) {
+        self.emit(AgentEvent::ApprovalRequest(data));
+    }
+    fn approval_resolved(&self, data: super::policy::ApprovalResolvedData) {
+        self.emit(AgentEvent::ApprovalResolved(data));
     }
 }
 
@@ -476,11 +630,66 @@ async fn dispatch_subagent_tool(
     skill_paths: &[String],
     execution_mode: ExecutionMode,
 ) -> SubagentToolOutcome {
-    if let Some(error) = tool_policy_error(execution_mode, name, args, false) {
+    let fallback_policy;
+    let policy = match &context.policy {
+        Some(p) => p,
+        None => {
+            fallback_policy = super::policy::EffectivePolicy::resolve(
+                &super::policy::SecurityPolicyConfig::default(),
+                None,
+                false,
+            );
+            &fallback_policy
+        }
+    };
+    let hook_cwd = policy
+        .workspace_cwd
+        .as_deref()
+        .unwrap_or(&context.cwd);
+    if let Err(reason) = super::policy::run_pre_tool_hooks(
+        hook_cwd,
+        policy.trusted,
+        &context.session_id,
+        "subagent",
+        name,
+        args,
+        &context.cancel,
+    )
+    .await
+    {
         return SubagentToolOutcome {
-            result: ToolExecutionResult::failure(error),
+            result: ToolExecutionResult::failure(reason),
             activated_skill: None,
         };
+    }
+    match super::policy::evaluate_tool_policy(
+        policy,
+        execution_mode,
+        &HashSet::new(),
+        name,
+        args,
+        false,
+    ) {
+        super::policy::PolicyDecision::Deny(reason) => {
+            return SubagentToolOutcome {
+                result: ToolExecutionResult::failure(reason),
+                activated_skill: None,
+            };
+        }
+        super::policy::PolicyDecision::Ask { summary, .. } => {
+            let mode_label = if execution_mode == ExecutionMode::RequestReview {
+                " (Request Review)"
+            } else {
+                ""
+            };
+            return SubagentToolOutcome {
+                result: ToolExecutionResult::failure(format!(
+                    "Subagent blocked before '{name}'{mode_label}: {summary} (interactive approval required in parent run)"
+                )),
+                activated_skill: None,
+            };
+        }
+        super::policy::PolicyDecision::Allow => {}
     }
     // Review maintenance needs a persistent, configured parent-run store. Do not
     // silently fall through to unknown tools or create a fresh store per call.
@@ -490,7 +699,7 @@ async fn dispatch_subagent_tool(
             activated_skill: None,
         };
     }
-    if name == "use_skill" {
+    let outcome = if name == "use_skill" {
         let skill_name = args
             .get("name")
             .and_then(|value| value.as_str())
@@ -506,7 +715,21 @@ async fn dispatch_subagent_tool(
             result,
             activated_skill: None,
         }
+    };
+    if !outcome.result.cancelled {
+        super::policy::run_post_tool_hooks(
+            hook_cwd,
+            policy.trusted,
+            &context.session_id,
+            "subagent",
+            name,
+            args,
+            outcome.result.success,
+            &context.cancel,
+        )
+        .await;
     }
+    outcome
 }
 
 fn safe_prefix(s: &str, char_count: usize) -> &str {
@@ -544,6 +767,8 @@ struct SubagentParams<'a> {
     execution_mode: ExecutionMode,
     completion_options: &'a CompletionOptions,
     compaction_threshold: Option<u32>,
+    policy: Option<&'a super::policy::EffectivePolicy>,
+    isolation: Option<&'a str>,
 }
 
 fn scope_subagent_artifact(scope: &str, mut artifact: Artifact) -> Artifact {
@@ -574,7 +799,7 @@ fn subagent_completion_options(parent: &CompletionOptions) -> CompletionOptions 
 
 fn mode_instructions(mode: ExecutionMode) -> &'static str {
     match mode {
-        ExecutionMode::RequestReview => "\n## Permission & Execution Mode: REQUEST REVIEW\nNative enforcement rejects write, execute, task mutation and MCP calls. No native approval flow exists; asking in prose does not grant permission.",
+        ExecutionMode::RequestReview => "\n## Permission & Execution Mode: REQUEST REVIEW\nNative enforcement pauses before write, execute, task mutation, and sensitive calls to request interactive operator approval.",
         ExecutionMode::Default => "\n## Permission & Execution Mode: DEFAULT\nAsk before sensitive or destructive operations. Standard non-destructive reads and edits can proceed directly.",
         ExecutionMode::Auto => "\n## Permission & Execution Mode: AUTO (PREVIEW)\nProceed autonomously on routine actions, but ask before operations with significant risk of data loss.",
         ExecutionMode::Turbo => "\n## Permission & Execution Mode: TURBO\nRun tools autonomously unless the operator imposes additional restrictions.",
@@ -601,35 +826,6 @@ fn mcp_connections_allowed(mode: ExecutionMode) -> bool {
     mode != ExecutionMode::RequestReview
 }
 
-fn tool_policy_error(
-    mode: ExecutionMode,
-    name: &str,
-    args: &serde_json::Value,
-    is_mcp: bool,
-) -> Option<String> {
-    if mode != ExecutionMode::RequestReview {
-        return None;
-    }
-    let read_only = !is_mcp
-        && (matches!(
-            name,
-            "read_file"
-                | "list_directory"
-                | "search_files"
-                | "fetch_web_page"
-                | "search_web"
-                | "use_skill"
-                | "skills_list"
-                | "skill_view"
-                | "spawn_subagent"
-        ) || (name == "manage_task"
-            && matches!(
-                args.get("action").and_then(|v| v.as_str()),
-                Some("list" | "status")
-            )));
-    (!read_only).then(|| format!("Request Review blocked tool '{name}' before execution: native approval is not available."))
-}
-
 fn subagent_workspace(
     workspace: &str,
     subpath: Option<&str>,
@@ -653,7 +849,8 @@ async fn subagent_system_prompt(
 ) -> Result<String, String> {
     let mut system = format!("You are an autonomous subagent specialized as '{role}'.\nWorking directory: {}\nTask: {task}\nFollow inherited operator and workspace constraints. Investigate with tools, then provide a standalone final report without tools.\n{inherited}", target.display());
     let root = super::tools::resolve_workspace_path(workspace, ".")?;
-    let relative = target
+    let canon_target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let relative = canon_target
         .strip_prefix(&root)
         .map_err(|_| "Subagent target escaped workspace")?;
     let mut prefix = std::path::PathBuf::new();
@@ -707,6 +904,17 @@ fn subagent_synthesis_failure(
     })
 }
 
+async fn discard_worktree_if_any(workspace_cwd: &str, worktree: Option<&super::git::WorktreeHandle>) {
+    if let Some(wt) = worktree {
+        let _ = super::git::discard_subagent_worktree(
+            workspace_cwd,
+            &wt.path.to_string_lossy(),
+            &wt.branch,
+        )
+        .await;
+    }
+}
+
 async fn run_subagent(
     emitter: &EmitterContext,
     provider: &ProviderConfig,
@@ -719,9 +927,21 @@ async fn run_subagent(
     let task = params.task;
     let subpath = params.subpath;
     let configured_skill_paths = params.skill_paths;
-    let target_dir = match subagent_workspace(workspace_cwd, subpath) {
-        Ok(path) => path,
-        Err(error) => return ToolExecutionResult::failure(error),
+    let worktree = if params.isolation == Some("worktree") {
+        match super::git::create_subagent_worktree(workspace_cwd, &subagent_id).await {
+            Ok(handle) => Some(handle),
+            Err(error) => return ToolExecutionResult::failure(error),
+        }
+    } else {
+        None
+    };
+    let target_dir = if let Some(wt) = &worktree {
+        wt.path.clone()
+    } else {
+        match subagent_workspace(workspace_cwd, subpath) {
+            Ok(path) => path,
+            Err(error) => return ToolExecutionResult::failure(error),
+        }
     };
     let cwd_str = target_dir.to_string_lossy().to_string();
 
@@ -734,6 +954,9 @@ async fn run_subagent(
         completed_at: None,
         summary: None,
         artifact_id: None,
+        worktree_path: worktree.as_ref().map(|wt| wt.path.to_string_lossy().to_string()),
+        worktree_branch: worktree.as_ref().map(|wt| wt.branch.clone()),
+        files_changed_count: None,
     };
     emitter.subagent(progress.clone());
 
@@ -748,6 +971,7 @@ async fn run_subagent(
     {
         Ok(system) => system,
         Err(error) => {
+            discard_worktree_if_any(workspace_cwd, worktree.as_ref()).await;
             progress.status = "failed".into();
             progress.summary = Some(error.clone());
             progress.completed_at = Some(chrono::Utc::now().timestamp_millis());
@@ -774,7 +998,12 @@ async fn run_subagent(
             t.get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(|n| n.as_str())
-                .map(|n| n != "spawn_subagent" && n != "learn_skill" && !is_review_skill_tool(n))
+                .map(|n| {
+                    n != "spawn_subagent"
+                        && n != "manage_schedule"
+                        && n != "learn_skill"
+                        && !is_review_skill_tool(n)
+                })
                 .unwrap_or(true)
         })
         .collect();
@@ -800,6 +1029,7 @@ async fn run_subagent(
         cwd: cwd_str,
         cancel: parent_cancel.clone(),
         sink: Some(sink),
+        policy: params.policy.cloned(),
     };
 
     let mut turns = 0;
@@ -810,6 +1040,7 @@ async fn run_subagent(
 
     while turns < max_turns {
         if parent_cancel.is_cancelled() {
+            discard_worktree_if_any(workspace_cwd, worktree.as_ref()).await;
             progress.status = "cancelled".into();
             progress.completed_at = Some(chrono::Utc::now().timestamp_millis());
             emitter.subagent(progress);
@@ -886,6 +1117,7 @@ async fn run_subagent(
         let result = match final_subagent_result {
             Some(r) => r,
             None => {
+                discard_worktree_if_any(workspace_cwd, worktree.as_ref()).await;
                 if parent_cancel.is_cancelled() {
                     progress.status = "cancelled".into();
                     progress.completed_at = Some(chrono::Utc::now().timestamp_millis());
@@ -921,6 +1153,7 @@ async fn run_subagent(
         };
 
         if result.cancelled || parent_cancel.is_cancelled() {
+            discard_worktree_if_any(workspace_cwd, worktree.as_ref()).await;
             progress.status = "cancelled".into();
             progress.completed_at = Some(chrono::Utc::now().timestamp_millis());
             emitter.subagent(progress);
@@ -1020,6 +1253,7 @@ async fn run_subagent(
     }
 
     if parent_cancel.is_cancelled() {
+        discard_worktree_if_any(workspace_cwd, worktree.as_ref()).await;
         progress.status = "cancelled".into();
         progress.completed_at = Some(chrono::Utc::now().timestamp_millis());
         emitter.subagent(progress);
@@ -1084,6 +1318,7 @@ async fn run_subagent(
             &parent_cancel,
             completed_cleanly,
         ) {
+            discard_worktree_if_any(workspace_cwd, worktree.as_ref()).await;
             failure.output.push_str(&format!("\n\n{partial}"));
             failure.output = redact_provider_error(failure.output, provider);
             progress.status = if failure.cancelled {
@@ -1123,6 +1358,27 @@ async fn run_subagent(
         final_text
     };
 
+    let mut wt_report_note = String::new();
+    let mut final_wt_path = None;
+    let mut final_wt_branch = None;
+    let mut final_wt_count = None;
+    if let Some(wt) = &worktree {
+        match super::git::worktree_diff_summary(&wt.path).await {
+            Ok((diff_text, changed)) if changed > 0 => {
+                final_wt_path = Some(wt.path.to_string_lossy().to_string());
+                final_wt_branch = Some(wt.branch.clone());
+                final_wt_count = Some(changed);
+                wt_report_note = format!(
+                    "\n\n## Isolated Worktree Diff ({changed} file(s) on `{}`)\n```diff\n{diff_text}\n```",
+                    wt.branch
+                );
+            }
+            _ => {
+                discard_worktree_if_any(workspace_cwd, worktree.as_ref()).await;
+            }
+        }
+    }
+
     let artifact_id = format!("art-{}", Uuid::new_v4());
     let artifact = Artifact {
         stream_revision: None,
@@ -1130,7 +1386,7 @@ async fn run_subagent(
         title: format!("Subagent: {}", role),
         artifact_type: "markdown".into(),
         language: Some("markdown".into()),
-        content: format!("# Subagent Report: {role}\n**Task**: {task}\n**Status**: Completed\n\n## Findings\n{report}"),
+        content: format!("# Subagent Report: {role}\n**Task**: {task}\n**Status**: Completed\n\n## Findings\n{report}{wt_report_note}"),
         file_path: None,
         timestamp: chrono::Utc::now().timestamp_millis(),
     };
@@ -1140,10 +1396,13 @@ async fn run_subagent(
     progress.completed_at = Some(chrono::Utc::now().timestamp_millis());
     progress.summary = Some(report.clone());
     progress.artifact_id = Some(artifact_id);
+    progress.worktree_path = final_wt_path;
+    progress.worktree_branch = final_wt_branch;
+    progress.files_changed_count = final_wt_count;
     emitter.subagent(progress);
 
     ToolExecutionResult::success(
-        format!("Subagent [{role}] completed successfully.\n\nSummary of findings:\n{report}"),
+        format!("Subagent [{role}] completed successfully.\n\nSummary of findings:\n{report}{wt_report_note}"),
         Some(artifact),
     )
 }
@@ -1256,6 +1515,11 @@ impl Drop for UpdatePermit {
     }
 }
 
+struct PendingApproval {
+    run_id: String,
+    tx: tokio::sync::oneshot::Sender<super::policy::ToolApprovalResponse>,
+}
+
 pub struct AgentRunner {
     // Admission always locks gate -> active -> reviews. Keep the gate locked
     // through registration so readiness and new work cannot race.
@@ -1263,6 +1527,8 @@ pub struct AgentRunner {
     active: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     reviews: Arc<Mutex<HashMap<String, ReviewState>>>,
     review_cadence: Arc<Mutex<ReviewCadence>>,
+    approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
+    scheduler: Arc<super::scheduler::SchedulerService>,
 }
 
 impl Default for AgentRunner {
@@ -1273,12 +1539,35 @@ impl Default for AgentRunner {
 
 impl AgentRunner {
     pub fn new() -> Self {
+        Self::with_scheduler(Arc::new(super::scheduler::SchedulerService::new()))
+    }
+
+    pub fn with_scheduler(scheduler: Arc<super::scheduler::SchedulerService>) -> Self {
         Self {
             update_gate: Arc::new(Mutex::new(UpdateGate::default())),
             active: Arc::new(Mutex::new(HashMap::new())),
             reviews: Arc::new(Mutex::new(HashMap::new())),
             review_cadence: Arc::new(Mutex::new(ReviewCadence::default())),
+            approvals: Arc::new(Mutex::new(HashMap::new())),
+            scheduler,
         }
+    }
+
+    pub fn respond_approval(
+        &self,
+        approval_id: &str,
+        response: super::policy::ToolApprovalResponse,
+    ) -> Result<(), String> {
+        let pending = self
+            .approvals
+            .lock()
+            .map_err(|_| "Approval registry is unavailable".to_string())?
+            .remove(approval_id)
+            .ok_or_else(|| "Approval request is no longer pending".to_string())?;
+        pending
+            .tx
+            .send(response)
+            .map_err(|_| "Approval waiter already closed".to_string())
     }
 
     /// Reserve quiescent native work before checking global background tasks.
@@ -1422,19 +1711,24 @@ impl AgentRunner {
     }
 
     pub fn abort(&self, run_id: &str) -> Result<(), String> {
-        let active = self
-            .active
-            .lock()
-            .map_err(|_| "Agent run registry is unavailable".to_string())?;
-        if let Some((_, token)) = active.get(run_id) {
-            token.cancel();
+        {
+            let active = self
+                .active
+                .lock()
+                .map_err(|_| "Agent run registry is unavailable".to_string())?;
+            if let Some((_, token)) = active.get(run_id) {
+                token.cancel();
+            }
+            let reviews = self
+                .reviews
+                .lock()
+                .map_err(|_| "Review registry is unavailable")?;
+            for review in reviews.values().filter(|review| review.run_id == run_id) {
+                review.cancel.cancel();
+            }
         }
-        let reviews = self
-            .reviews
-            .lock()
-            .map_err(|_| "Review registry is unavailable")?;
-        for review in reviews.values().filter(|review| review.run_id == run_id) {
-            review.cancel.cancel();
+        if let Ok(mut approvals) = self.approvals.lock() {
+            approvals.retain(|_, pending| pending.run_id != run_id);
         }
         Ok(())
     }
@@ -1442,6 +1736,9 @@ impl AgentRunner {
     pub fn finish(&self, run_id: &str) {
         if let Ok(mut active) = self.active.lock() {
             active.remove(run_id);
+        }
+        if let Ok(mut approvals) = self.approvals.lock() {
+            approvals.retain(|_, pending| pending.run_id != run_id);
         }
     }
 
@@ -1525,7 +1822,35 @@ impl AgentRunner {
                     return;
                 }
             };
-        let mcp_servers = if mcp_connections_allowed(request.execution_mode) {
+        let keep_awake = super::storage::load_settings()
+            .await
+            .map(|s| s.keep_awake_during_runs)
+            .unwrap_or(true);
+        let _keep_awake_guard = keep_awake.then(super::power::KeepAwakeGuard::acquire);
+
+        let project_config = match super::policy::load_project_config(&workspace_cwd).await {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                emitter.error(error);
+                None
+            }
+        };
+        let workspace_trusted = super::policy::is_workspace_trusted(&workspace_cwd).await;
+        let extra_grants =
+            super::policy::load_workspace_allowlist_grants(&workspace_cwd).await;
+        let effective_policy = Arc::new(
+            super::policy::EffectivePolicy::resolve(
+                &request.security_policy,
+                project_config.as_ref(),
+                workspace_trusted,
+            )
+            .with_workspace_cwd(&workspace_cwd)
+            .with_extra_allowlist(extra_grants),
+        );
+        let effective_mode = effective_policy.effective_execution_mode(request.execution_mode);
+        let session_grants = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+        let mcp_servers = if mcp_connections_allowed(effective_mode) {
             request.mcp_servers.as_slice()
         } else {
             &[]
@@ -1581,13 +1906,28 @@ impl AgentRunner {
         if let Some(memory) = &workspace_memory {
             system.push_str(&format!("\n## Workspace AGENTS.md instructions\n{memory}"));
         }
-        let inherited_policy = inherited_run_policy(
+        let rules_list =
+            super::policy::load_rules_for_prompt(&workspace_cwd, effective_policy.trusted).await;
+        let rules_prompt = super::policy::render_rules_prompt(&rules_list);
+        if !rules_prompt.is_empty() {
+            system.push_str(&rules_prompt);
+        }
+        if let Some(extra_sys) = &effective_policy.system_prompt_append {
+            system.push_str(&format!("\n## Project instructions\n{extra_sys}"));
+        }
+        let mut inherited_policy = inherited_run_policy(
             request.system_prompt.as_deref(),
             workspace_memory.as_deref(),
-            request.execution_mode,
+            effective_mode,
         );
+        if !rules_prompt.is_empty() {
+            inherited_policy.push_str(&rules_prompt);
+        }
+        if let Some(extra_sys) = &effective_policy.system_prompt_append {
+            inherited_policy.push_str(&format!("\n## Project instructions\n{extra_sys}"));
+        }
         system.push_str(&format!("\n## Active workspace\n{workspace_cwd}"));
-        system.push_str(mode_instructions(request.execution_mode));
+        system.push_str(mode_instructions(effective_mode));
 
         let request_messages = messages_with_skill_context(&request.messages, &selected_context);
         let mut conversation = Vec::new();
@@ -1882,7 +2222,12 @@ impl AgentRunner {
                 let foreground_skill_tools = foreground_skill_tools.clone();
                 let inherited_policy = inherited_policy.clone();
                 let completion_options = options.clone();
-                let execution_mode = request.execution_mode;
+                let execution_mode = effective_mode;
+                let effective_policy = Arc::clone(&effective_policy);
+                let session_grants = Arc::clone(&session_grants);
+                let approvals = Arc::clone(&self.approvals);
+                let scheduler = Arc::clone(&self.scheduler);
+                let unattended = request.unattended;
                 let compaction_threshold = request.auto_compaction_enabled.then_some(request.auto_compaction_threshold_tokens.unwrap_or(65_536));
 
                 async move {
@@ -1941,16 +2286,71 @@ impl AgentRunner {
                         cwd: workspace_cwd.clone(),
                         cancel: cancel.clone(),
                         sink: Some(sink),
+                        policy: Some((*effective_policy).clone()),
                     };
 
-                    let mut execution = if let Some(error) = tool_policy_error(
-                        execution_mode,
+                    let is_mcp = mcp.contains(&prep.function_name);
+                    let hook_result = super::policy::run_pre_tool_hooks(
+                        &workspace_cwd,
+                        workspace_trusted,
+                        &emitter.session_id,
+                        &emitter.run_id,
                         &prep.function_name,
                         &prep.args,
-                        mcp.contains(&prep.function_name),
-                    ) {
-                        ToolExecutionResult::failure(error)
-                    } else if mcp.contains(&prep.function_name) {
+                        &cancel,
+                    )
+                    .await;
+                    let gate_result = if let Err(reason) = hook_result {
+                        Err(ToolExecutionResult::failure(reason))
+                    } else {
+                        let decision = {
+                            let grants = session_grants.lock().unwrap_or_else(|e| e.into_inner());
+                            super::policy::evaluate_tool_policy(
+                                &effective_policy,
+                                execution_mode,
+                                &grants,
+                                &prep.function_name,
+                                &prep.args,
+                                is_mcp,
+                            )
+                        };
+                        match decision {
+                            super::policy::PolicyDecision::Allow => Ok(()),
+                            super::policy::PolicyDecision::Deny(reason) => {
+                                Err(ToolExecutionResult::failure(reason))
+                            }
+                            super::policy::PolicyDecision::Ask {
+                                summary,
+                                detail,
+                                risk_level,
+                                suggested_pattern,
+                            } => {
+                                if unattended {
+                                    Err(ToolExecutionResult::failure(format!(
+                                        "Unattended scheduled run blocked action requiring approval: {summary}"
+                                    )))
+                                } else {
+                                    await_tool_approval(
+                                        &approvals,
+                                        &session_grants,
+                                        &emitter,
+                                        &workspace_cwd,
+                                        &prep,
+                                        started_at,
+                                        is_mcp,
+                                        (&summary, &detail, risk_level, suggested_pattern),
+                                        &cancel,
+                                    )
+                                    .await
+                                }
+                            }
+                        }
+                    };
+
+                    let tool_executed = gate_result.is_ok();
+                    let mut execution = if let Err(blocked) = gate_result {
+                        blocked
+                    } else if is_mcp {
                         let outcome = tokio::select! {
                             _ = cancel.cancelled() => Err("MCP call cancelled".to_string()),
                             result = mcp.call(&prep.function_name, prep.args.clone()) => result,
@@ -2050,6 +2450,11 @@ impl AgentRunner {
                             .or_else(|| prep.args.get("maxTurns"))
                             .and_then(|v| v.as_u64())
                             .map(|v| v as usize);
+                        let isolation = prep
+                            .args
+                            .get("isolation")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
                         let params = SubagentParams {
                             role: &role,
                             task: &task,
@@ -2060,6 +2465,8 @@ impl AgentRunner {
                             execution_mode,
                             completion_options: &completion_options,
                             compaction_threshold,
+                            policy: Some(&effective_policy),
+                            isolation: isolation.as_deref(),
                         };
                         run_subagent(
                             &emitter,
@@ -2067,6 +2474,15 @@ impl AgentRunner {
                             &workspace_cwd,
                             params,
                             cancel.clone(),
+                        )
+                        .await
+                    } else if prep.function_name == "manage_schedule" {
+                        super::scheduler::execute_manage_schedule_tool(
+                            &scheduler,
+                            &emitter.app,
+                            &prep.args,
+                            &workspace_cwd,
+                            execution_mode,
                         )
                         .await
                     } else {
@@ -2094,6 +2510,20 @@ impl AgentRunner {
                         }
                         exec
                     };
+
+                    if tool_executed && !execution.cancelled {
+                        super::policy::run_post_tool_hooks(
+                            &workspace_cwd,
+                            workspace_trusted,
+                            &emitter.session_id,
+                            &emitter.run_id,
+                            &prep.function_name,
+                            &prep.args,
+                            execution.success,
+                            &cancel,
+                        )
+                        .await;
+                    }
 
                     let mut artifact_id = None;
                     if let Some(artifact) = execution.artifact.take() {
@@ -2915,6 +3345,38 @@ fn valid_provider_messages(messages: &[serde_json::Value]) -> bool {
     pending.is_empty()
 }
 
+fn user_content_with_mentions(message: &ChatMessage) -> serde_json::Value {
+    let mut val = super::images::user_content(message);
+    let Some(attachments) = &message.attachments else {
+        return val;
+    };
+    let previews: Vec<String> = attachments
+        .iter()
+        .filter_map(|att| {
+            let preview = att.preview.as_deref()?.trim();
+            if preview.is_empty() {
+                return None;
+            }
+            let kind = att.kind.as_deref().unwrap_or("context");
+            let bounded: String = preview.chars().take(4_000).collect();
+            Some(format!("[Attached {kind}: {}]\n{bounded}", att.name))
+        })
+        .collect();
+    if previews.is_empty() {
+        return val;
+    }
+    let joined: String = previews.join("\n\n").chars().take(12_000).collect();
+    let suffix = format!("\n\n{joined}");
+    match &mut val {
+        serde_json::Value::String(s) => s.push_str(&suffix),
+        serde_json::Value::Array(items) => {
+            items.push(serde_json::json!({ "type": "text", "text": suffix }));
+        }
+        _ => {}
+    }
+    val
+}
+
 fn append_history_message(conversation: &mut Vec<serde_json::Value>, message: &ChatMessage) {
     if message.role == "assistant" {
         if let Some(native) = message
@@ -2928,7 +3390,7 @@ fn append_history_message(conversation: &mut Vec<serde_json::Value>, message: &C
     }
     match message.role.as_str() {
         "user" => conversation.push(
-            serde_json::json!({"role":"user","content":super::images::user_content(message)}),
+            serde_json::json!({"role":"user","content":user_content_with_mentions(message)}),
         ),
         "system" => {
             conversation.push(serde_json::json!({"role":"system","content":message.content}))
@@ -3816,25 +4278,39 @@ mod tests {
 
     #[test]
     fn foreground_skill_tools_request_review_allows_only_reads() {
+        let policy = super::super::policy::EffectivePolicy::resolve(
+            &super::super::policy::SecurityPolicyConfig::default(),
+            None,
+            false,
+        );
+        let grants = HashSet::new();
         for name in ["skills_list", "skill_view"] {
             assert!(
-                tool_policy_error(
-                    ExecutionMode::RequestReview,
-                    name,
-                    &serde_json::json!({}),
-                    false
-                )
-                .is_none(),
+                matches!(
+                    super::super::policy::evaluate_tool_policy(
+                        &policy,
+                        ExecutionMode::RequestReview,
+                        &grants,
+                        name,
+                        &serde_json::json!({}),
+                        false
+                    ),
+                    super::super::policy::PolicyDecision::Allow
+                ),
                 "{name}"
             );
         }
-        assert!(tool_policy_error(
-            ExecutionMode::RequestReview,
-            "skill_manage",
-            &serde_json::json!({}),
-            false
-        )
-        .is_some());
+        assert!(matches!(
+            super::super::policy::evaluate_tool_policy(
+                &policy,
+                ExecutionMode::RequestReview,
+                &grants,
+                "skill_manage",
+                &serde_json::json!({}),
+                false
+            ),
+            super::super::policy::PolicyDecision::Ask { .. }
+        ));
     }
 
     #[tokio::test]
@@ -3844,6 +4320,7 @@ mod tests {
             cwd: String::new(),
             cancel: CancellationToken::new(),
             sink: None,
+            ..Default::default()
         };
         for name in ["skills_list", "skill_view", "skill_manage", "learn_skill"] {
             let outcome = dispatch_subagent_tool(
@@ -4345,6 +4822,7 @@ mod tests {
             cwd,
             cancel: CancellationToken::new(),
             sink: None,
+            ..Default::default()
         };
         let mut skills = Vec::new();
         for name in [
@@ -4374,34 +4852,56 @@ mod tests {
             );
         }
         assert!(!root.join("forbidden.txt").exists());
-        assert!(tool_policy_error(
-            ExecutionMode::RequestReview,
-            "mcp_read",
-            &serde_json::json!({}),
-            true
-        )
-        .is_some());
-        assert!(tool_policy_error(
-            ExecutionMode::RequestReview,
-            "read_file",
-            &serde_json::json!({}),
-            false
-        )
-        .is_none());
-        assert!(tool_policy_error(
-            ExecutionMode::RequestReview,
-            "spawn_subagent",
-            &serde_json::json!({}),
-            false
-        )
-        .is_none());
-        assert!(tool_policy_error(
-            ExecutionMode::Turbo,
-            "write_file",
-            &serde_json::json!({}),
-            false
-        )
-        .is_none());
+        let policy = super::super::policy::EffectivePolicy::resolve(
+            &super::super::policy::SecurityPolicyConfig::default(),
+            None,
+            false,
+        );
+        let grants = HashSet::new();
+        assert!(!matches!(
+            super::super::policy::evaluate_tool_policy(
+                &policy,
+                ExecutionMode::RequestReview,
+                &grants,
+                "mcp_read",
+                &serde_json::json!({}),
+                true
+            ),
+            super::super::policy::PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            super::super::policy::evaluate_tool_policy(
+                &policy,
+                ExecutionMode::RequestReview,
+                &grants,
+                "read_file",
+                &serde_json::json!({}),
+                false
+            ),
+            super::super::policy::PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            super::super::policy::evaluate_tool_policy(
+                &policy,
+                ExecutionMode::RequestReview,
+                &grants,
+                "spawn_subagent",
+                &serde_json::json!({}),
+                false
+            ),
+            super::super::policy::PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            super::super::policy::evaluate_tool_policy(
+                &policy,
+                ExecutionMode::Turbo,
+                &grants,
+                "write_file",
+                &serde_json::json!({}),
+                false
+            ),
+            super::super::policy::PolicyDecision::Allow
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4808,6 +5308,7 @@ mod tests {
             cwd: cwd.clone(),
             cancel: CancellationToken::new(),
             sink: None,
+            ..Default::default()
         };
 
         let outcome = dispatch_subagent_tool(
@@ -5791,5 +6292,106 @@ mod tests {
         assert_eq!(*completed.lock().unwrap(), expected_completion);
         assert_eq!(peak.load(Ordering::SeqCst), TOOL_BATCH_CONCURRENCY);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn approval_broker_resolves_and_abort_unblocks_pending_waiters() {
+        use std::time::Duration;
+        let runner = AgentRunner::new();
+        let events = ToolEventCollector::default();
+        let cancel = runner.begin("run-apr", "sess-apr").unwrap();
+        let emitter = EmitterContext {
+            app: AgentHost::new(events.clone()),
+            run_id: "run-apr".into(),
+            session_id: "sess-apr".into(),
+        };
+        let grants = Arc::new(Mutex::new(HashSet::new()));
+        let prep = PreparedCall {
+            call_id: "c1".into(),
+            function_name: "run_command".into(),
+            arguments_raw: r#"{"command":"git status"}"#.into(),
+            ui_id: "ui-1".into(),
+            args: serde_json::json!({"command":"git status"}),
+            malformed_error: None,
+        };
+
+        let approvals = Arc::clone(&runner.approvals);
+        let grants_clone = Arc::clone(&grants);
+        let emitter_clone = emitter.clone();
+        let cancel_clone = cancel.clone();
+        let waiter = tokio::spawn(async move {
+            await_tool_approval(
+                &approvals,
+                &grants_clone,
+                &emitter_clone,
+                "",
+                &prep,
+                1,
+                false,
+                ("Approve git", "git status", "high", Some("git *".into())),
+                &cancel_clone,
+            )
+            .await
+        });
+
+        let approval_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(id) = events.0.lock().unwrap().iter().find_map(|ev| {
+                    if ev["type"] == "approval_request" {
+                        ev["data"]["approvalId"].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                }) {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("approval_request event must be emitted");
+
+        runner
+            .respond_approval(
+                &approval_id,
+                super::super::policy::ToolApprovalResponse {
+                    decision: super::super::policy::ToolApprovalDecision::AllowSession,
+                    note: None,
+                },
+            )
+            .unwrap();
+        assert!(waiter.await.unwrap().is_ok());
+        assert!(grants.lock().unwrap().contains("cmd:git status"));
+
+        // Abort unblocks any still-pending approval cleanly.
+        let prep2 = PreparedCall {
+            call_id: "c2".into(),
+            function_name: "write_file".into(),
+            arguments_raw: r#"{"path":"a.txt"}"#.into(),
+            ui_id: "ui-2".into(),
+            args: serde_json::json!({"path":"a.txt"}),
+            malformed_error: None,
+        };
+        let approvals2 = Arc::clone(&runner.approvals);
+        let grants2 = Arc::clone(&grants);
+        let waiter2 = tokio::spawn(async move {
+            await_tool_approval(
+                &approvals2,
+                &grants2,
+                &emitter,
+                "",
+                &prep2,
+                2,
+                false,
+                ("Approve write", "a.txt", "medium", None),
+                &cancel,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        runner.abort("run-apr").unwrap();
+        let res2 = waiter2.await.unwrap().unwrap_err();
+        assert!(res2.cancelled || res2.output.contains("closed"));
+        runner.finish("run-apr");
     }
 }

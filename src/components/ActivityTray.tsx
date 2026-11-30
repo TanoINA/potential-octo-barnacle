@@ -11,11 +11,13 @@ interface ActivityTrayProps {
   onSelectArtifact?: (artifactId: string) => void;
   onKillTask?: (taskId: string) => void;
   onRefreshTasks?: () => void;
+  onApplyWorktree?: (worktreePath: string, branch: string) => Promise<string | void>;
+  onDiscardWorktree?: (worktreePath: string, branch: string) => Promise<void>;
   docked?: boolean;
 }
 
 export function ActivityTray({
-  subagents = [], tasks = [], activeSkills = [], onSelectArtifact, onKillTask, onRefreshTasks, docked = false,
+  subagents = [], tasks = [], activeSkills = [], onSelectArtifact, onKillTask, onRefreshTasks, onApplyWorktree, onDiscardWorktree, docked = false,
 }: ActivityTrayProps) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
@@ -54,7 +56,12 @@ export function ActivityTray({
           tabIndex={0}
           className="max-h-[min(320px,35vh)] overflow-x-hidden overflow-y-auto overscroll-contain border-t border-[var(--ui-stroke-quaternary)] p-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ui-accent)]"
         >
-          <SubagentTreeCard subagents={subagents} onSelectArtifact={onSelectArtifact} />
+          <SubagentTreeCard
+            subagents={subagents}
+            onSelectArtifact={onSelectArtifact}
+            onApplyWorktree={onApplyWorktree}
+            onDiscardWorktree={onDiscardWorktree}
+          />
           <BackgroundTasksCard tasks={tasks} onKillTask={onKillTask} onRefreshTasks={onRefreshTasks} />
           {activeSkills.length > 0 && (
             <section className="rounded-lg border border-[var(--ui-stroke-tertiary)] bg-[var(--ui-bg-chrome)] p-2.5">

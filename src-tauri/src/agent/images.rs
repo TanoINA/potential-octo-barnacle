@@ -326,6 +326,7 @@ mod tests {
             path: path.to_string_lossy().into_owned(),
             name: name.into(),
             is_dir: false,
+            ..Default::default()
         }
     }
 
@@ -442,6 +443,7 @@ mod tests {
             path: path.to_str().unwrap().to_owned(),
             name: "long.png".into(),
             is_dir: false,
+            ..Default::default()
         };
         let inputs = prepare_attachments(std::slice::from_ref(&attachment)).unwrap();
         assert_eq!(inputs.len(), 1);
@@ -463,6 +465,7 @@ mod tests {
                 path: path.into(),
                 name: "image.png".into(),
                 is_dir: false,
+                ..Default::default()
             };
             assert!(
                 prepare_attachments(&[attachment])

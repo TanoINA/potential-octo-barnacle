@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(release.notes.as_deref(), Some("Bounded release notes"));
         assert!(release.download_url("absent-target").is_err());
         assert!(super::super::release_policy::is_newer(env!("CARGO_PKG_VERSION"), &release.version.to_string()));
-        for version in ["0.2.9", env!("CARGO_PKG_VERSION"), "0.3.0+metadata"] {
+        for version in ["0.2.9", env!("CARGO_PKG_VERSION"), concat!(env!("CARGO_PKG_VERSION"), "+metadata")] {
             assert!(!super::super::release_policy::is_newer(env!("CARGO_PKG_VERSION"), version));
         }
         let mut malformed = raw_json;
